@@ -87,6 +87,7 @@ export interface LiveExecutionPort {
    *  OK answer) — the runner drops it; a result with `acceptedAmountUsd` reports a reduced landing
    *  (see PlaceEntryOrderResult). */
   placeEntryOrder(args: PlaceEntryOrderArgs): Promise<PlaceEntryOrderResult | null>;
+  placeEntryOrderList?(argsList: PlaceEntryOrderArgs[]): Promise<(PlaceEntryOrderResult | null)[]>;
   /**
    * Split an entry notional into per-order pieces, each independently placeable under the
    * exchange's per-order quantity cap (an oversized order gets SILENTLY reduced by the exchange).
@@ -113,6 +114,25 @@ export interface LiveExecutionPort {
   replaceTakeProfit(args: ReplaceProtectiveOrderArgs): Promise<ReplaceProtectiveOrderResult | null>;
   cancelTakeProfit(args: CancelProtectiveOrderArgs): Promise<boolean>;
   closePositionMarket(args: ClosePositionMarketArgs): Promise<ClosePositionMarketResult | null>;
+}
+
+export interface EntryOrderFillBar {
+  openTimestamp: number;
+  high: number;
+  low: number;
+}
+
+export interface EntryOrderPartiallyFilledArgs {
+  exchangeOrderId: string;
+  filledAmountUsd: number;
+  fillBar?: EntryOrderFillBar;
+  avgFillPrice?: number;
+}
+
+export interface BookEntryFillArgs {
+  fillBar?: EntryOrderFillBar;
+  filledAmountUsd?: number;
+  avgFillPrice?: number;
 }
 
 export interface LiveEntryOrderState {
@@ -198,7 +218,7 @@ export interface EntryOrderFilledArgs {
   // kline mirror). When provided it overrides the runner's last-CLOSED-bar currentBar for the fill's
   // bar attribution (entryTime / FilledOrder.fillTime + fillBar* fields) — fixing the off-by-one for
   // strategies that snapshot the entry candle. Omit in backtest/paper (fills are already intra-bar).
-  fillBar?: { openTimestamp: number; high: number; low: number };
+  fillBar?: EntryOrderFillBar;
   // The USD notional ACTUALLY filled, when it differs from the order's full amountUsd (a partial fill
   // the live engine crystallized by cancelling the remainder). When provided, the booked position is
   // sized from it instead of the order's full amountUsd. Omit in backtest/paper and for full fills —

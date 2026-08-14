@@ -4,6 +4,7 @@ export type {
   ClosePositionMarketArgs,
   ClosePositionMarketResult,
   EntryOrderFilledArgs,
+  EntryOrderPartiallyFilledArgs,
   LiveEntryOrderState,
   LiveExecutionPort,
   LiveOrderSide,

@@ -13,13 +13,16 @@ import type {
   TradingEnv,
 } from "../types";
 import type {
+  BookEntryFillArgs,
   CancelEntryOrderArgs,
   EntryOrderFilledArgs,
+  EntryOrderPartiallyFilledArgs,
   LiveEntryOrderState,
   LiveExecutionPort,
   LivePositionState,
   LiveRunnerSnapshot,
   LiveStrategyRunnerOptions,
+  PlaceEntryOrderResult,
   ProtectiveOrderFilledArgs,
   ProtectiveOrderSyncState,
 } from "./types";
@@ -200,14 +203,43 @@ export class LiveStrategyRunner implements TradingEnv {
 
     this.entryOrderList = this.entryOrderList.filter((entry) => entry.localOrderId !== order.localOrderId);
 
+    await this.bookEntryFill(order, args);
+  }
+
+  async handleEntryOrderPartiallyFilled(args: EntryOrderPartiallyFilledArgs): Promise<void> {
+    this.ensureInitialized();
+
+    const order = this.entryOrderList.find((entry) => entry.exchangeOrderId === args.exchangeOrderId);
+
+    if (!order || args.filledAmountUsd <= 0) return;
+
+    const fillPrice = args.avgFillPrice ?? order.price;
+    const filledContracts = args.filledAmountUsd / fillPrice;
+    const plannedContracts = order.amountUsd / order.price;
+    const remainingContracts = plannedContracts - filledContracts;
+
+    if (remainingContracts <= plannedContracts * 1e-9) {
+      await this.handleEntryOrderFilled({
+        exchangeOrderId: args.exchangeOrderId,
+        fillBar: args.fillBar,
+        filledAmountUsd: args.filledAmountUsd,
+        avgFillPrice: args.avgFillPrice,
+      });
+
+      return;
+    }
+
+    order.amountUsd = remainingContracts * order.price;
+    await this.bookEntryFill(order, args);
+  }
+
+  private async bookEntryFill(order: LiveEntryOrderState, args: BookEntryFillArgs): Promise<void> {
     // In live a limit fills mid-forming-bar, but this.currentBar is the previous CLOSED bar. The engine
     // supplies the real forming fill bar in args.fillBar so the fill is attributed to the bar it
     // physically happened on (entryTime / fillTime + the fillBar* the strategy snapshots). Without it
     // (backtest/paper, where fills are intra-bar) fall back to currentBar.
     const fillTime = args.fillBar?.openTimestamp ?? this.currentBar?.time ?? 0;
 
-    // A partial fill the engine crystallized supplies the real filled notional; a full fill (and all
-    // backtest/paper fills, which consume the whole order) omits it, so the order's amountUsd stands.
     const filledAmountUsd = args.filledAmountUsd ?? order.amountUsd;
     // The exchange's real average fill price wins over the limit target — a resting limit can fill
     // better than its price, and the book must mirror the exchange (see EntryOrderFilledArgs).
@@ -838,6 +870,20 @@ export class LiveStrategyRunner implements TradingEnv {
 
       if (unplacedList.length === 0) break;
 
+      if (this.port.placeEntryOrderList && unplacedList.length > 1) {
+        const resultList = await this.port.placeEntryOrderList(
+          unplacedList.map((order) => ({
+            localOrderId: order.localOrderId,
+            side: order.side,
+            price: order.price,
+            amountUsd: order.amountUsd,
+          })),
+        );
+
+        unplacedList.forEach((order, index) => this.applyEntryPlacementResult(order, resultList[index] ?? null));
+        continue;
+      }
+
       for (const order of unplacedList) {
         const result = await this.port.placeEntryOrder({
           localOrderId: order.localOrderId,
@@ -846,32 +892,41 @@ export class LiveStrategyRunner implements TradingEnv {
           amountUsd: order.amountUsd,
         });
 
-        if (result === null) {
-          this.entryOrderList = this.entryOrderList.filter((entry) => entry.localOrderId !== order.localOrderId);
-          this.emitEvent("entry_order_rejected", { localOrderId: order.localOrderId, price: order.price });
-          continue;
-        }
-
-        order.exchangeOrderId = result.exchangeOrderId;
-
-        const acceptedAmountUsd = result.acceptedAmountUsd;
-
-        if (acceptedAmountUsd === undefined || acceptedAmountUsd >= order.amountUsd) continue;
-
-        const shortfallAmountUsd = order.amountUsd - acceptedAmountUsd;
-
-        order.amountUsd = acceptedAmountUsd;
-        this.entryOrderList.push({
-          localOrderId: `lo_${this.nextLocalOrderNumber++}`,
-          side: order.side,
-          price: order.price,
-          amountUsd: shortfallAmountUsd,
-          exchangeOrderId: null,
-          createdAtBar: order.createdAtBar,
-        });
+        this.applyEntryPlacementResult(order, result);
       }
     }
 
+    await this.finishExecuteSync();
+  }
+
+  private applyEntryPlacementResult(order: LiveEntryOrderState, result: PlaceEntryOrderResult | null): void {
+    if (result === null) {
+      this.entryOrderList = this.entryOrderList.filter((entry) => entry.localOrderId !== order.localOrderId);
+      this.emitEvent("entry_order_rejected", { localOrderId: order.localOrderId, price: order.price });
+
+      return;
+    }
+
+    order.exchangeOrderId = result.exchangeOrderId;
+
+    const acceptedAmountUsd = result.acceptedAmountUsd;
+
+    if (acceptedAmountUsd === undefined || acceptedAmountUsd >= order.amountUsd) return;
+
+    const shortfallAmountUsd = order.amountUsd - acceptedAmountUsd;
+
+    order.amountUsd = acceptedAmountUsd;
+    this.entryOrderList.push({
+      localOrderId: `lo_${this.nextLocalOrderNumber++}`,
+      side: order.side,
+      price: order.price,
+      amountUsd: shortfallAmountUsd,
+      exchangeOrderId: null,
+      createdAtBar: order.createdAtBar,
+    });
+  }
+
+  private async finishExecuteSync(): Promise<void> {
     if (this.desiredMarketEntry !== null) {
       const entry = this.desiredMarketEntry;
 

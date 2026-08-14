@@ -1517,4 +1517,209 @@ describe("LiveStrategyRunner 24h volume", () => {
 
     expect(seenList).toEqual([1_000_000, 9_000_000]);
   });
+
+  describe("handleEntryOrderPartiallyFilled", () => {
+    it("books the increment and keeps the order resting with the shrunken remainder", async () => {
+      const port = new FakeExecutionPort();
+      const strategy = makeLadderStrategy({
+        onBar(_bar, _ma, env) {
+          if (env.getBarIndex() === 0) env.placeLimitOrder("buy", 100, 1000);
+        },
+      });
+      const runner = new LiveStrategyRunner(strategy, { port });
+
+      await runner.feedClosedBar(makeBar(1000));
+      await runner.handleEntryOrderPartiallyFilled({ exchangeOrderId: "ex_1", filledAmountUsd: 600 });
+
+      const positionList = runner.getPositionStateList();
+
+      expect(positionList).toHaveLength(1);
+      expect(positionList[0].amountUsd).toBe(600);
+
+      const orderList = runner.getEntryOrderStateList();
+
+      expect(orderList).toHaveLength(1);
+      expect(orderList[0].exchangeOrderId).toBe("ex_1");
+      expect(orderList[0].amountUsd).toBe(400);
+    });
+
+    it("books a second increment of the same order without double-counting", async () => {
+      const port = new FakeExecutionPort();
+      const filledList: FilledOrder[] = [];
+      const strategy = makeLadderStrategy({
+        onBar(_bar, _ma, env) {
+          if (env.getBarIndex() === 0) env.placeLimitOrder("buy", 100, 1000);
+        },
+        onOrderFill(order) {
+          filledList.push(order);
+        },
+      });
+      const runner = new LiveStrategyRunner(strategy, { port });
+
+      await runner.feedClosedBar(makeBar(1000));
+      await runner.handleEntryOrderPartiallyFilled({ exchangeOrderId: "ex_1", filledAmountUsd: 600 });
+      await runner.handleEntryOrderPartiallyFilled({ exchangeOrderId: "ex_1", filledAmountUsd: 200 });
+
+      const positionList = runner.getPositionStateList();
+
+      expect(positionList).toHaveLength(2);
+      expect(positionList[0].amountUsd).toBe(600);
+      expect(positionList[1].amountUsd).toBe(200);
+      expect(filledList).toHaveLength(2);
+      expect(runner.getEntryOrderStateList()[0].amountUsd).toBe(200);
+    });
+
+    it("degrades into a full fill when the increment consumes the whole remainder", async () => {
+      const port = new FakeExecutionPort();
+      const strategy = makeLadderStrategy({
+        onBar(_bar, _ma, env) {
+          if (env.getBarIndex() === 0) env.placeLimitOrder("buy", 100, 1000);
+        },
+      });
+      const runner = new LiveStrategyRunner(strategy, { port });
+
+      await runner.feedClosedBar(makeBar(1000));
+      await runner.handleEntryOrderPartiallyFilled({ exchangeOrderId: "ex_1", filledAmountUsd: 1000 });
+
+      expect(runner.getPositionStateList()).toHaveLength(1);
+      expect(runner.getEntryOrderStateList()).toHaveLength(0);
+    });
+
+    it("keeps the order resting when contracts remain even though the increment's USD covers the planned notional", async () => {
+      const port = new FakeExecutionPort();
+      const strategy = makeLadderStrategy({
+        onBar(_bar, _ma, env) {
+          if (env.getBarIndex() === 0) env.placeLimitOrder("buy", 100, 1000);
+        },
+      });
+      const runner = new LiveStrategyRunner(strategy, { port });
+
+      await runner.feedClosedBar(makeBar(1000));
+
+      await runner.handleEntryOrderPartiallyFilled({ exchangeOrderId: "ex_1", filledAmountUsd: 9.9 * 101.02, avgFillPrice: 101.02 });
+
+      const orderList = runner.getEntryOrderStateList();
+
+      expect(orderList).toHaveLength(1);
+      expect(orderList[0].amountUsd).toBeCloseTo(0.1 * 100, 9);
+      expect(runner.getPositionStateList()[0].contracts).toBeCloseTo(9.9, 9);
+    });
+
+    it("books the position at the exchange's average fill price when supplied", async () => {
+      const port = new FakeExecutionPort();
+      const strategy = makeLadderStrategy({
+        onBar(_bar, _ma, env) {
+          if (env.getBarIndex() === 0) env.placeLimitOrder("buy", 100, 1000);
+        },
+      });
+      const runner = new LiveStrategyRunner(strategy, { port });
+
+      await runner.feedClosedBar(makeBar(1000));
+      await runner.handleEntryOrderPartiallyFilled({ exchangeOrderId: "ex_1", filledAmountUsd: 600, avgFillPrice: 99.5 });
+
+      const position = runner.getPositionStateList()[0];
+
+      expect(position.entryPrice).toBe(99.5);
+      expect(position.contracts).toBe(600 / 99.5);
+    });
+  });
+
+  describe("placeEntryOrderList (batch placement)", () => {
+    class BatchCapablePort extends FakeExecutionPort {
+      batchArgsList: PlaceEntryOrderArgs[][] = [];
+      nextBatchResultList: (PlaceEntryOrderResult | null)[] | null = null;
+      private nextBatchId = 1;
+
+      async placeEntryOrderList(argsList: PlaceEntryOrderArgs[]): Promise<(PlaceEntryOrderResult | null)[]> {
+        this.batchArgsList.push(argsList);
+
+        if (this.nextBatchResultList !== null) {
+          const resultList = this.nextBatchResultList;
+          this.nextBatchResultList = null;
+
+          return resultList;
+        }
+
+        return argsList.map(() => ({ exchangeOrderId: `exb_${this.nextBatchId++}` }));
+      }
+    }
+
+    function makeThreeRungStrategy(): Strategy {
+      return makeLadderStrategy({
+        onBar(_bar, _ma, env) {
+          if (env.getBarIndex() === 0) {
+            env.placeLimitOrder("buy", 100, 1000);
+            env.placeLimitOrder("buy", 98, 1000);
+            env.placeLimitOrder("buy", 96, 1000);
+          }
+        },
+      });
+    }
+
+    it("sends the whole ladder through one batch call instead of one request per rung", async () => {
+      const port = new BatchCapablePort();
+      const runner = new LiveStrategyRunner(makeThreeRungStrategy(), { port });
+
+      await runner.feedClosedBar(makeBar(1000));
+
+      expect(port.batchArgsList).toHaveLength(1);
+      expect(port.batchArgsList[0]).toHaveLength(3);
+      expect(port.callsOf("placeEntryOrder")).toHaveLength(0);
+      expect(runner.getEntryOrderStateList().map((order) => order.exchangeOrderId)).toEqual(["exb_1", "exb_2", "exb_3"]);
+    });
+
+    it("drops a rejected rung from the batch and keeps the accepted ones", async () => {
+      const port = new BatchCapablePort();
+      const rejectedList: Array<Record<string, unknown>> = [];
+      const runner = new LiveStrategyRunner(makeThreeRungStrategy(), {
+        port,
+        onEvent(event) {
+          if (event.type === "entry_order_rejected") rejectedList.push(event.data);
+        },
+      });
+
+      port.nextBatchResultList = [{ exchangeOrderId: "exb_1" }, null, { exchangeOrderId: "exb_3" }];
+
+      await runner.feedClosedBar(makeBar(1000));
+
+      expect(rejectedList).toHaveLength(1);
+      expect(runner.getEntryOrderStateList().map((order) => order.exchangeOrderId)).toEqual(["exb_1", "exb_3"]);
+    });
+
+    it("tops up a reduced batch landing with a follow-up placement, same as the one-by-one path", async () => {
+      const port = new BatchCapablePort();
+      const runner = new LiveStrategyRunner(makeThreeRungStrategy(), { port });
+
+      port.nextBatchResultList = [
+        { exchangeOrderId: "exb_1", acceptedAmountUsd: 400 },
+        { exchangeOrderId: "exb_2" },
+        { exchangeOrderId: "exb_3" },
+      ];
+
+      await runner.feedClosedBar(makeBar(1000));
+
+      const orderList = runner.getEntryOrderStateList();
+      const amountByOrderId = new Map(orderList.map((order) => [order.exchangeOrderId, order.amountUsd]));
+
+      expect(amountByOrderId.get("exb_1")).toBe(400);
+      expect(orderList).toHaveLength(4);
+      expect(orderList[3].amountUsd).toBe(600);
+      expect(orderList[3].exchangeOrderId).not.toBeNull();
+    });
+
+    it("falls back to one-by-one placement when only one order is unplaced", async () => {
+      const port = new BatchCapablePort();
+      const strategy = makeLadderStrategy({
+        onBar(_bar, _ma, env) {
+          if (env.getBarIndex() === 0) env.placeLimitOrder("buy", 100, 1000);
+        },
+      });
+      const runner = new LiveStrategyRunner(strategy, { port });
+
+      await runner.feedClosedBar(makeBar(1000));
+
+      expect(port.batchArgsList).toHaveLength(0);
+      expect(port.callsOf("placeEntryOrder")).toHaveLength(1);
+    });
+  });
 });

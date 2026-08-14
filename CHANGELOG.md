@@ -6,6 +6,24 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ---
 
+## [2.3.0] — 2026-08-14
+
+### Added
+
+- **`handleEntryOrderPartiallyFilled`** у живого раннера: частичное заполнение ЖИВОЙ заявки заносит
+  позицию немедленно (это вооружает стоп), а заявка остаётся в книге с уменьшенным остатком и тем же
+  биржевым номером — ступень продолжает добирать задуманное. Аргумент `filledAmountUsd` — прирост,
+  не накопленный итог. Прирост, исчерпавший остаток, деградирует в обычное полное заполнение.
+  Повод: VELVETUSDT 14.08.2026 — 79% ступени залито, позиция была невидима боту до 12 часов, без
+  стопа на бирже. (`src/live/live-strategy-runner.ts`, `src/live/types.ts`)
+- **`placeEntryOrderList` в контракте порта** (опционально): вся лесенка уходит на биржу ОДНИМ
+  запросом, когда порт умеет пакетную постановку; раннер зовёт его вместо цикла по одной, разбор
+  исходов (отказ, урезанная посадка с доливкой остатка) общий с одиночным путём
+  (`applyEntryPlacementResult`). Повод: три последовательных запроса ставили лесенку 5,7 секунды,
+  а цена успевает шлёпнуть в диапазон и уйти. (`src/live/types.ts`, `src/live/live-strategy-runner.ts`)
+
+---
+
 ## [2.2.0] — 2026-08-04
 
 Extends `TradingEnv.getVolume24h` (24h quote turnover — added in `2.1.0` for the backtest player only) to the live and paper runners, so a liquidity-gating strategy sees the same series outside the player.
