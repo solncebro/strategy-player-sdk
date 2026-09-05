@@ -6,6 +6,23 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ---
 
+## [2.4.0] — 2026-09-03
+
+### Added
+
+- **Ответ порта «пока подождать» (`PlaceEntryOrderDeferredResult`, `{ isDeferred: true }`)** на
+  `placeEntryOrder`/`placeEntryOrderList`: заявка остаётся в книге незаявленной (без биржевого номера,
+  без события `entry_order_rejected`) и предлагается порту снова на каждой следующей синхронизации —
+  в том числе на той, что идёт сразу за заполнением. Так порт подаёт лесенку на биржу по одной ступени:
+  следующая уходит только после заливки предыдущей, а не вся лесенка стенкой на тонком стакане.
+  Проход постановки, не поставивший ни одной заявки, завершает цикл (раньше «есть незаявленные» значило
+  «есть работа», и цикл крутился бы трижды впустую). `PlaceEntryOrderResult` стал объединением
+  `PlaceEntryOrderPlacedResult | PlaceEntryOrderDeferredResult`; сторож — `isDeferredEntryPlacement`.
+  Прежние порты, отвечающие `{ exchangeOrderId }` или `null`, работают без изменений.
+  (`src/live/types.ts`, `src/live/live-strategy-runner.ts`, `src/live/index.ts`)
+
+---
+
 ## [2.3.0] — 2026-08-14
 
 ### Added

@@ -14,6 +14,8 @@ export type {
   OpenPositionMarketArgs,
   OpenPositionMarketResult,
   PlaceEntryOrderArgs,
+  PlaceEntryOrderDeferredResult,
+  PlaceEntryOrderPlacedResult,
   PlaceEntryOrderResult,
   ProtectiveOrderFilledArgs,
   ProtectiveOrderSyncState,
@@ -21,6 +23,6 @@ export type {
   ReplaceProtectiveOrderResult,
   SplitEntryNotionalArgs,
 } from "./types";
-export { MARKET_CLOSE_FILLED_EVENT, MARKET_ENTRY_FILLED_EVENT } from "./types";
+export { MARKET_CLOSE_FILLED_EVENT, MARKET_ENTRY_FILLED_EVENT, isDeferredEntryPlacement } from "./types";
 export { LiveStrategyRunner } from "./live-strategy-runner";
 export { PaperStrategyRunner } from "./paper-strategy-runner";

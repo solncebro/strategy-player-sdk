@@ -1624,6 +1624,159 @@ describe("LiveStrategyRunner 24h volume", () => {
     });
   });
 
+  describe("deferred entry placement (the port answers \"not yet\")", () => {
+    // A port that pays the ladder out one rung at a time: the first unplaced order is placed, the
+    // rest are deferred — they stay booked but never reach the exchange until asked again.
+    class PacingPort extends FakeExecutionPort {
+      batchArgsList: PlaceEntryOrderArgs[][] = [];
+      /** The test flips this back to false to mimic the resting rung having filled. */
+      hasRestingOrder = false;
+      private nextPacedId = 1;
+
+      async placeEntryOrder(args: PlaceEntryOrderArgs): Promise<PlaceEntryOrderResult | null> {
+        this.callList.push({ method: "placeEntryOrder", args });
+
+        return this.placeOne();
+      }
+
+      async placeEntryOrderList(argsList: PlaceEntryOrderArgs[]): Promise<(PlaceEntryOrderResult | null)[]> {
+        this.batchArgsList.push(argsList);
+
+        return argsList.map(() => this.placeOne());
+      }
+
+      private placeOne(): PlaceEntryOrderResult {
+        if (this.hasRestingOrder) return { isDeferred: true };
+
+        this.hasRestingOrder = true;
+
+        return { exchangeOrderId: `exp_${this.nextPacedId++}` };
+      }
+    }
+
+    class AlwaysDeferringPort extends FakeExecutionPort {
+      async placeEntryOrder(args: PlaceEntryOrderArgs): Promise<PlaceEntryOrderResult | null> {
+        this.callList.push({ method: "placeEntryOrder", args });
+        return { isDeferred: true };
+      }
+    }
+
+    function makeStackedRungStrategy(): Strategy {
+      return makeLadderStrategy({
+        onBar(_bar, _ma, env) {
+          if (env.getBarIndex() === 0) {
+            env.placeLimitOrder("sell", 100, 1000);
+            env.placeLimitOrder("sell", 100, 1000);
+            env.placeLimitOrder("sell", 100, 1000);
+          }
+        },
+      });
+    }
+
+    it("keeps a deferred order in the book unplaced, without reporting a rejection", async () => {
+      const port = new AlwaysDeferringPort();
+      const rejectedList: Array<Record<string, unknown>> = [];
+      const strategy = makeLadderStrategy({
+        onBar(_bar, _ma, env) {
+          if (env.getBarIndex() === 0) env.placeLimitOrder("sell", 100, 1000);
+        },
+      });
+      const runner = new LiveStrategyRunner(strategy, {
+        port,
+        onEvent(event) {
+          if (event.type === "entry_order_rejected") rejectedList.push(event.data);
+        },
+      });
+
+      await runner.feedClosedBar(makeBar(1000));
+
+      expect(rejectedList).toHaveLength(0);
+      expect(runner.getEntryOrderStateList()).toHaveLength(1);
+      expect(runner.getEntryOrderStateList()[0].exchangeOrderId).toBeNull();
+      expect(runner.getPendingOrderList()).toHaveLength(1);
+    });
+
+    it("asks the port once per order per sync — a pass that placed nothing ends the placement loop", async () => {
+      const port = new AlwaysDeferringPort();
+      const runner = new LiveStrategyRunner(makeStackedRungStrategy(), { port });
+
+      await runner.feedClosedBar(makeBar(1000));
+
+      expect(port.callsOf("placeEntryOrder")).toHaveLength(3);
+    });
+
+    it("re-asks the port for deferred orders on the sync that follows a fill, so the next rung goes out right after the previous one filled", async () => {
+      const port = new PacingPort();
+      const runner = new LiveStrategyRunner(makeStackedRungStrategy(), { port });
+
+      await runner.feedClosedBar(makeBar(1000));
+
+      // One placing pass, then one top-up pass that the port answers "not yet" to — and the loop ends
+      // there instead of running its third pass.
+      expect(port.batchArgsList).toHaveLength(2);
+      expect(port.batchArgsList[1]).toHaveLength(2);
+      expect(runner.getEntryOrderStateList().map((order) => order.exchangeOrderId)).toEqual(["exp_1", null, null]);
+
+      port.hasRestingOrder = false;
+      await runner.handleEntryOrderFilled({ exchangeOrderId: "exp_1" });
+
+      expect(port.batchArgsList.length).toBeGreaterThan(2);
+      expect(runner.getEntryOrderStateList().map((order) => order.exchangeOrderId)).toEqual(["exp_2", null]);
+      expect(runner.getPositionStateList()).toHaveLength(1);
+
+      port.hasRestingOrder = false;
+      await runner.handleEntryOrderFilled({ exchangeOrderId: "exp_2" });
+
+      expect(runner.getEntryOrderStateList().map((order) => order.exchangeOrderId)).toEqual(["exp_3"]);
+      expect(runner.getPositionStateList()).toHaveLength(2);
+    });
+
+    it("gives the next order its turn in the same sync when the port rejected the one before it", async () => {
+      class RejectFirstPort extends FakeExecutionPort {
+        private isFirst = true;
+
+        async placeEntryOrder(args: PlaceEntryOrderArgs): Promise<PlaceEntryOrderResult | null> {
+          this.callList.push({ method: "placeEntryOrder", args });
+
+          if (this.isFirst) {
+            this.isFirst = false;
+
+            return null;
+          }
+
+          return { exchangeOrderId: "exr_2" };
+        }
+      }
+      const port = new RejectFirstPort();
+      const strategy = makeLadderStrategy({
+        onBar(_bar, _ma, env) {
+          if (env.getBarIndex() === 0) {
+            env.placeLimitOrder("sell", 100, 1000);
+            env.placeLimitOrder("sell", 100, 1000);
+          }
+        },
+      });
+      const runner = new LiveStrategyRunner(strategy, { port });
+
+      await runner.feedClosedBar(makeBar(1000));
+
+      expect(runner.getEntryOrderStateList().map((order) => order.exchangeOrderId)).toEqual(["exr_2"]);
+    });
+
+    it("cancels a deferred order locally — nothing to confirm on the exchange", async () => {
+      const port = new PacingPort();
+      const runner = new LiveStrategyRunner(makeStackedRungStrategy(), { port });
+
+      await runner.feedClosedBar(makeBar(1000));
+
+      const deferredId = runner.getEntryOrderStateList()[1].localOrderId;
+
+      expect(runner.cancelOrder(deferredId)).toBe(true);
+      expect(runner.getEntryOrderStateList()).toHaveLength(2);
+      expect(port.callsOf("cancelEntryOrder")).toHaveLength(0);
+    });
+  });
+
   describe("placeEntryOrderList (batch placement)", () => {
     class BatchCapablePort extends FakeExecutionPort {
       batchArgsList: PlaceEntryOrderArgs[][] = [];

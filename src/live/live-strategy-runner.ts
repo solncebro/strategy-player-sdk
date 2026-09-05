@@ -26,7 +26,7 @@ import type {
   ProtectiveOrderFilledArgs,
   ProtectiveOrderSyncState,
 } from "./types";
-import { MARKET_CLOSE_FILLED_EVENT, MARKET_ENTRY_FILLED_EVENT } from "./types";
+import { MARKET_CLOSE_FILLED_EVENT, MARKET_ENTRY_FILLED_EVENT, isDeferredEntryPlacement } from "./types";
 
 const ZERO_MA: MaValues = { ma25: 0, ma50: 0, ma100: 0, ma200: 0 };
 const DEFAULT_HISTORY_LIMIT = 1000;
@@ -865,10 +865,16 @@ export class LiveStrategyRunner implements TradingEnv {
     // Multi-pass placement: a reduced landing shrinks the booked order to what the exchange really
     // accepted and pushes the shortfall as a fresh order, placed by the NEXT pass of this same sync
     // — the intended notional reaches the exchange immediately, never waiting for another bar.
+    // A deferred order ("not yet", see PlaceEntryOrderDeferredResult) stays unplaced on purpose, so
+    // "unplaced orders remain" no longer means "more work this sync": a pass that neither placed nor
+    // rejected anything ends the loop, otherwise every sync would ask the port three times for the
+    // same answer. A rejection IS progress — the next order gets its turn in the same sync.
     for (let placementPass = 0; placementPass < MAX_ENTRY_PLACEMENT_PASS_COUNT; placementPass++) {
       const unplacedList = this.entryOrderList.filter((entry) => entry.exchangeOrderId === null);
 
       if (unplacedList.length === 0) break;
+
+      let progressCount = 0;
 
       if (this.port.placeEntryOrderList && unplacedList.length > 1) {
         const resultList = await this.port.placeEntryOrderList(
@@ -880,38 +886,43 @@ export class LiveStrategyRunner implements TradingEnv {
           })),
         );
 
-        unplacedList.forEach((order, index) => this.applyEntryPlacementResult(order, resultList[index] ?? null));
-        continue;
-      }
-
-      for (const order of unplacedList) {
-        const result = await this.port.placeEntryOrder({
-          localOrderId: order.localOrderId,
-          side: order.side,
-          price: order.price,
-          amountUsd: order.amountUsd,
+        unplacedList.forEach((order, index) => {
+          if (this.applyEntryPlacementResult(order, resultList[index] ?? null) !== "deferred") progressCount++;
         });
+      } else {
+        for (const order of unplacedList) {
+          const result = await this.port.placeEntryOrder({
+            localOrderId: order.localOrderId,
+            side: order.side,
+            price: order.price,
+            amountUsd: order.amountUsd,
+          });
 
-        this.applyEntryPlacementResult(order, result);
+          if (this.applyEntryPlacementResult(order, result) !== "deferred") progressCount++;
+        }
       }
+
+      if (progressCount === 0) break;
     }
 
     await this.finishExecuteSync();
   }
 
-  private applyEntryPlacementResult(order: LiveEntryOrderState, result: PlaceEntryOrderResult | null): void {
+  private applyEntryPlacementResult(order: LiveEntryOrderState, result: PlaceEntryOrderResult | null): "placed" | "rejected" | "deferred" {
     if (result === null) {
       this.entryOrderList = this.entryOrderList.filter((entry) => entry.localOrderId !== order.localOrderId);
       this.emitEvent("entry_order_rejected", { localOrderId: order.localOrderId, price: order.price });
 
-      return;
+      return "rejected";
     }
+
+    if (isDeferredEntryPlacement(result)) return "deferred";
 
     order.exchangeOrderId = result.exchangeOrderId;
 
     const acceptedAmountUsd = result.acceptedAmountUsd;
 
-    if (acceptedAmountUsd === undefined || acceptedAmountUsd >= order.amountUsd) return;
+    if (acceptedAmountUsd === undefined || acceptedAmountUsd >= order.amountUsd) return "placed";
 
     const shortfallAmountUsd = order.amountUsd - acceptedAmountUsd;
 
@@ -924,6 +935,8 @@ export class LiveStrategyRunner implements TradingEnv {
       exchangeOrderId: null,
       createdAtBar: order.createdAtBar,
     });
+
+    return "placed";
   }
 
   private async finishExecuteSync(): Promise<void> {

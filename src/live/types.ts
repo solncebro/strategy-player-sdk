@@ -9,7 +9,7 @@ export interface PlaceEntryOrderArgs {
   amountUsd: number;
 }
 
-export interface PlaceEntryOrderResult {
+export interface PlaceEntryOrderPlacedResult {
   exchangeOrderId: string;
   /** Set when the exchange accepted the order SMALLER than requested: the notional actually resting
    *  on the exchange. The runner then shrinks the booked order to this value and immediately places
@@ -17,6 +17,22 @@ export interface PlaceEntryOrderResult {
    *  part is topped up instead (the position must fill as fast as possible). */
   acceptedAmountUsd?: number;
 }
+
+/**
+ * "Not yet": the port chose to hold this order back. It stays in the book unplaced (no exchange
+ * id, no rejection event) and is offered to the port again on every following sync — the sync
+ * after a fill included. This is how a port pays a ladder out one rung at a time: the next rung
+ * reaches the exchange only once the previous one has filled, instead of the whole ladder resting
+ * as one wall on a thin book.
+ */
+export interface PlaceEntryOrderDeferredResult {
+  isDeferred: true;
+}
+
+export type PlaceEntryOrderResult = PlaceEntryOrderPlacedResult | PlaceEntryOrderDeferredResult;
+
+export const isDeferredEntryPlacement = (result: PlaceEntryOrderResult): result is PlaceEntryOrderDeferredResult =>
+  "isDeferred" in result && result.isDeferred === true;
 
 export interface SplitEntryNotionalArgs {
   price: number;
