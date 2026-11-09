@@ -1876,3 +1876,25 @@ describe("LiveStrategyRunner 24h volume", () => {
     });
   });
 });
+
+describe("growing live history capacity", () => {
+  it("preserves the existing price and open-interest prefix when capacity grows", () => {
+    const runner = new LiveStrategyRunner(makeLadderStrategy(), { port: new FakeExecutionPort(), historyLimit: 2 });
+
+    for (let index = 0; index < 3; index++) runner.catchUpBar(makeBar(index), undefined, { time: index, open: index, high: index, low: index, close: index });
+
+    runner.raiseHistoryLimit(5);
+
+    for (let index = 3; index < 6; index++) runner.catchUpBar(makeBar(index), undefined, { time: index, open: index, high: index, low: index, close: index });
+
+    runner.raiseHistoryLimit(1);
+    expect(runner.getHistory(10).map((bar) => bar.time)).toEqual([0, 1, 2, 3, 4]);
+    expect(runner.getOiOhlcHistory(10).map((bar) => bar?.time)).toEqual([0, 1, 2, 3, 4]);
+  });
+
+  it.each([0, -1, 1.5, Infinity, NaN])("rejects invalid capacity %s", (value) => {
+    const runner = new LiveStrategyRunner(makeLadderStrategy(), { port: new FakeExecutionPort() });
+
+    expect(() => runner.raiseHistoryLimit(value)).toThrow(/positive integer/);
+  });
+});

@@ -1,6 +1,8 @@
-import type { BacktestEvent, Bar, MaValues, OiOhlc, Strategy } from "../types";
+import type { BacktestEvent, Bar, MaValues, OiOhlc, ParamValue, Strategy } from "../types";
 import { MockTradingEnv } from "../testing/mock-trading-env";
 import type { MockTradingEnvOptions } from "../testing/mock-trading-env";
+import type { PaperRunnerSnapshot } from "../snapshot.types";
+import { assemblePaperSnapshot, validateAndClonePaperSnapshot } from "../snapshot-validation";
 
 const ZERO_MA: MaValues = { ma25: 0, ma50: 0, ma100: 0, ma200: 0 };
 /** Label for the single timeframe a live/paper feed carries (the player passes a real "30"/"240"/…). */
@@ -15,7 +17,7 @@ const LIVE_RESOLUTION = "live";
 export class PaperStrategyRunner extends MockTradingEnv {
   private drainedEventCount = 0;
   /** The runtime's own 24h-volume series, filled bar by bar (the player loads it upfront instead). */
-  private readonly volume24hByTime = new Map<number, number>();
+  private volume24hByTime = new Map<number, number>();
   private isVolumeSeriesRegistered = false;
   private readonly resolution: string;
 
@@ -70,5 +72,59 @@ export class PaperStrategyRunner extends MockTradingEnv {
     this.drainedEventCount = eventList.length;
 
     return newEventList;
+  }
+
+  setParams(params: Record<string, ParamValue>): void {
+    this.getRuntime().setParams(params);
+  }
+
+  getSnapshot(): PaperRunnerSnapshot {
+    const runnerSnapshot = {
+      version: 1,
+      resolution: this.resolution,
+      initialized: this.initialized,
+      strategySnapshot: this.strategy.getStateSnapshot?.() ?? null,
+      drainedEventCount: this.drainedEventCount,
+      volume24hByTime: [...this.volume24hByTime.entries()],
+    };
+
+    // The runtime returns its part already validated and copied.
+    return assemblePaperSnapshot(runnerSnapshot, this.getRuntime().getSnapshot());
+  }
+
+  restoreSnapshot(value: unknown): void {
+    const snapshot = validateAndClonePaperSnapshot(value);
+
+    if (snapshot.resolution !== this.resolution) {
+      throw new Error(
+        `Invalid snapshot: resolution ${snapshot.resolution} does not match runner resolution ${this.resolution}`,
+      );
+    }
+
+    if (snapshot.strategySnapshot !== null && !this.strategy.restoreStateSnapshot) {
+      throw new Error("Invalid snapshot: strategy cannot restore its saved state");
+    }
+
+    // A fresh strategy instance has never run init, and what init sets up outside the saved state would
+    // be missing. It runs before the runtime is restored, as the original ran it before its first bar, so
+    // its effects on the runtime (events) are replaced by the checkpoint.
+    if (snapshot.initialized && !this.initialized) this.strategy.init?.(this.getRuntime());
+
+    this.getRuntime().restoreSnapshot(snapshot.runtimeSnapshot);
+    this.volume24hByTime = new Map(snapshot.volume24hByTime);
+
+    if (this.volume24hByTime.size > 0) {
+      this.getRuntime().setVolume24hForResolution(this.resolution, this.volume24hByTime);
+      this.isVolumeSeriesRegistered = true;
+    } else {
+      this.isVolumeSeriesRegistered = false;
+    }
+
+    this.drainedEventCount = snapshot.drainedEventCount;
+    this.initialized = snapshot.initialized;
+
+    if (snapshot.strategySnapshot !== null) {
+      this.strategy.restoreStateSnapshot?.(snapshot.strategySnapshot);
+    }
   }
 }

@@ -19,6 +19,7 @@ import { StrategyRuntimeContext } from "../runtime/strategy-runtime-context";
 export interface MockTradingEnvOptions {
   initialBalance?: number;
   commission?: BacktestContextOptions["commission"];
+  stopLossSlippagePercent?: number;
   fundingRateList?: FundingRate[];
   params?: Record<string, ParamValue>;
   rawConfig?: Record<string, unknown>;
@@ -39,13 +40,14 @@ export interface FeedBarInput {
 
 export class MockTradingEnv {
   private readonly runtime: StrategyRuntimeContext;
-  private readonly strategy: Strategy;
-  private initialized = false;
+  protected readonly strategy: Strategy;
+  protected initialized = false;
 
   constructor(strategy: Strategy, options?: MockTradingEnvOptions) {
     const initialBalance = options?.initialBalance ?? 10000;
     this.runtime = new StrategyRuntimeContext(initialBalance, {
       commission: options?.commission,
+      stopLossSlippagePercent: options?.stopLossSlippagePercent,
       fundingRateList: options?.fundingRateList,
       params: options?.params ?? strategy.params,
       rawConfig: options?.rawConfig,

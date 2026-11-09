@@ -68,7 +68,7 @@ export class LiveStrategyRunner implements TradingEnv {
   private readonly rawConfig: Record<string, unknown>;
   private readonly onEvent?: (event: BacktestEvent) => void;
   private readonly balanceProvider?: () => number;
-  private readonly historyLimit: number;
+  private historyLimit: number;
   private readonly oiProvider: OiProvider | null;
 
   private barHistory: Bar[] = [];
@@ -114,6 +114,11 @@ export class LiveStrategyRunner implements TradingEnv {
   }
 
   // ---------------------------------------------------------------------- runner API
+
+  raiseHistoryLimit(historyLimit: number): void {
+    if (!Number.isSafeInteger(historyLimit) || historyLimit <= 0) throw new Error("History limit must be a positive integer");
+    this.historyLimit = Math.max(this.historyLimit, historyLimit);
+  }
 
   async feedClosedBar(bar: Bar, maValues?: MaValues, oiBar?: OiOhlc, volume24hUsd?: number): Promise<void> {
     this.ensureInitialized();

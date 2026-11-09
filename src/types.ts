@@ -99,6 +99,8 @@ export interface Trade {
   tag?: string;
   commission: number;
   funding: number;
+  slippage?: number;
+  slippagePercent?: number;
   netPnl: number;
   /**
    * Strategy-provided, display-ready values for the strategy's declared
@@ -191,6 +193,7 @@ export interface TimeframeData {
 
 export interface BacktestContextOptions {
   commission?: CommissionConfig;
+  stopLossSlippagePercent?: number;
   fundingRateList?: FundingRate[];
   params?: Record<string, ParamValue>;
   rawConfig?: Record<string, unknown>;
@@ -219,6 +222,7 @@ export interface BacktestConfig {
   dateTo: number;
   initialBalance: number;
   commission?: CommissionConfig;
+  stopLossSlippagePercent?: number;
   useFunding?: boolean;
 }
 
@@ -227,6 +231,7 @@ export interface BacktestMetrics {
   totalPnlPercent: number;
   totalCommission: number;
   totalFunding: number;
+  totalSlippage?: number;
   totalNetPnl: number;
   totalTrades: number;
   winTrades: number;

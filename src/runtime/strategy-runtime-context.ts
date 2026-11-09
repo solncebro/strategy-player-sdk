@@ -22,12 +22,15 @@ import type {
   TradingEnv,
 } from "../types";
 import { barDurationMs } from "./timeframe";
+import type { RuntimeTimeframeSnapshot, SerializedAuxSeriesData, StrategyRuntimeSnapshot } from "../snapshot.types";
+import { validateAndCloneRuntimeSnapshot } from "../snapshot-validation";
 
 interface ClosePositionByIdArgs {
   positionId: string;
   exitPrice: number;
   exitReason: string;
   commissionType: "maker" | "taker" | null;
+  isStopLoss?: boolean;
 }
 
 interface TimeframeStore {
@@ -73,6 +76,62 @@ function createTimeframeStore(data: TimeframeData): TimeframeStore {
     oiOhlcHistory: [],
     maCacheIndex: -2,
     maCacheValue: null,
+  };
+}
+
+function serializeAuxSeriesData(data: AuxSeriesData): SerializedAuxSeriesData {
+  return {
+    oiByTime: [...data.oiByTime.entries()],
+    liqLongByTime: [...data.liqLongByTime.entries()],
+    liqShortByTime: [...data.liqShortByTime.entries()],
+    lsrByTime: [...data.lsrByTime.entries()],
+    oiOhlcByTime: [...(data.oiOhlcByTime ?? new Map()).entries()],
+  };
+}
+
+function deserializeAuxSeriesData(data: SerializedAuxSeriesData): AuxSeriesData {
+  return {
+    oiByTime: new Map(data.oiByTime),
+    liqLongByTime: new Map(data.liqLongByTime),
+    liqShortByTime: new Map(data.liqShortByTime),
+    lsrByTime: new Map(data.lsrByTime),
+    oiOhlcByTime: new Map(data.oiOhlcByTime),
+  };
+}
+
+function captureEnumerableParams(params: Record<string, ParamValue>): Record<string, ParamValue> {
+  const captured: Record<string, ParamValue> = {};
+
+  for (const key in params) captured[key] = params[key];
+
+  return captured;
+}
+
+function snapshotTimeframeStore(store: TimeframeStore): RuntimeTimeframeSnapshot {
+  return {
+    resolution: store.resolution,
+    barList: store.barList,
+    auxSeriesData: serializeAuxSeriesData(store.auxSeriesData),
+    durationMs: store.durationMs,
+    currentIndex: store.currentIndex,
+    auxHistoryByKind: store.auxHistoryByKind,
+    oiOhlcHistory: store.oiOhlcHistory,
+    maCacheIndex: store.maCacheIndex,
+    maCacheValue: store.maCacheValue,
+  };
+}
+
+function restoreTimeframeStore(snapshot: RuntimeTimeframeSnapshot): TimeframeStore {
+  return {
+    resolution: snapshot.resolution,
+    barList: snapshot.barList,
+    auxSeriesData: deserializeAuxSeriesData(snapshot.auxSeriesData),
+    durationMs: snapshot.durationMs,
+    currentIndex: snapshot.currentIndex,
+    auxHistoryByKind: snapshot.auxHistoryByKind,
+    oiOhlcHistory: snapshot.oiOhlcHistory,
+    maCacheIndex: snapshot.maCacheIndex,
+    maCacheValue: snapshot.maCacheValue,
   };
 }
 
@@ -137,29 +196,31 @@ export class StrategyRuntimeContext implements TradingEnv {
 
   private pendingOrderList: PendingOrder[] = [];
   private nextOrderId = 1;
-  private readonly commission: CommissionConfig;
+  private commission: CommissionConfig;
+  private stopLossSlippagePercent: number;
   private totalCommission = 0;
   private totalFunding = 0;
 
-  private readonly fundingRateList: FundingRate[];
+  private fundingRateList: FundingRate[];
   private fundingIndex = 0;
-  private readonly applyFundingCost: boolean;
+  private applyFundingCost: boolean;
 
-  private readonly params: Record<string, ParamValue>;
-  private readonly rawConfig: Record<string, unknown>;
+  private params: Record<string, ParamValue>;
+  private rawConfig: Record<string, unknown>;
   private strategy: Strategy | null = null;
   private eventList: BacktestEvent[] = [];
 
-  private readonly auxSeriesData: AuxSeriesData;
-  private readonly auxHistoryByKind: Record<AuxSeriesKind, Array<number | null>> = {
+  private auxSeriesData: AuxSeriesData;
+  private auxHistoryByKind: Record<AuxSeriesKind, Array<number | null>> = {
     oi: [],
     liqLong: [],
     liqShort: [],
     lsr: [],
   };
-  private readonly oiOhlcHistory: Array<OiOhlc | null> = [];
-  private readonly oiOhlcByTime: Map<number, OiOhlc>;
+  private oiOhlcHistory: Array<OiOhlc | null> = [];
+  private oiOhlcByTime: Map<number, OiOhlc>;
   private readonly oiProvider: OiProvider | null;
+  private frozenOiHistoryLength = 0;
 
   private readonly timeframeStoreByRes = new Map<string, TimeframeStore>();
 
@@ -173,6 +234,19 @@ export class StrategyRuntimeContext implements TradingEnv {
   constructor(initialBalance: number, options?: BacktestContextOptions) {
     this.balance = initialBalance;
     this.commission = options?.commission ?? ZERO_COMMISSION;
+    this.stopLossSlippagePercent = options?.stopLossSlippagePercent === undefined
+      ? 0
+      : options.stopLossSlippagePercent;
+
+    if (
+      typeof this.stopLossSlippagePercent !== "number" ||
+      !Number.isFinite(this.stopLossSlippagePercent) ||
+      this.stopLossSlippagePercent < 0 ||
+      this.stopLossSlippagePercent > 100
+    ) {
+      throw new Error("stopLossSlippagePercent must be a finite number between 0 and 100");
+    }
+
     this.fundingRateList = options?.fundingRateList ?? [];
     this.applyFundingCost = options?.applyFundingCost ?? true;
     this.params = options?.params ?? {};
@@ -192,6 +266,115 @@ export class StrategyRuntimeContext implements TradingEnv {
 
   setMainResolution(resolution: string): void {
     this.mainResolution = resolution;
+  }
+
+  setParams(params: Record<string, ParamValue>): void {
+    this.params = params;
+  }
+
+  getSnapshot(): StrategyRuntimeSnapshot {
+    const capturedOiOhlcHistory = this.barHistory.map((bar, index) => {
+      if (index < this.frozenOiHistoryLength) return this.oiOhlcHistory[index] ?? null;
+
+      return this.oiProvider?.(bar.time) ?? this.oiOhlcHistory[index] ?? null;
+    });
+    const capturedOiHistory = this.oiProvider === null
+      ? this.auxHistoryByKind.oi
+      : capturedOiOhlcHistory.map((bar) => bar?.close ?? null);
+    const capturedAuxHistoryByKind = { ...this.auxHistoryByKind, oi: capturedOiHistory };
+
+    return validateAndCloneRuntimeSnapshot({
+      version: 1,
+      positionList: [...this.positionById.values()],
+      nextPositionId: this.nextPositionId,
+      commissionByPositionId: [...this.commissionByPositionId.entries()],
+      displayByPositionId: [...this.displayByPositionId.entries()],
+      fundingByPositionId: [...this.fundingByPositionId.entries()],
+      balance: this.balance,
+      tradeList: this.tradeList,
+      equityList: this.equityList,
+      barHistory: this.barHistory,
+      currentBarIndex: this.currentBarIndex,
+      currentBar: this.currentBar,
+      pendingOrderList: this.pendingOrderList,
+      nextOrderId: this.nextOrderId,
+      commission: this.commission,
+      stopLossSlippagePercent: this.stopLossSlippagePercent,
+      totalCommission: this.totalCommission,
+      totalFunding: this.totalFunding,
+      fundingRateList: this.fundingRateList,
+      fundingIndex: this.fundingIndex,
+      applyFundingCost: this.applyFundingCost,
+      params: captureEnumerableParams(this.params),
+      rawConfig: this.rawConfig,
+      eventList: this.eventList,
+      auxSeriesData: serializeAuxSeriesData(this.auxSeriesData),
+      auxHistoryByKind: capturedAuxHistoryByKind,
+      oiOhlcHistory: capturedOiOhlcHistory,
+      oiOhlcByTime: [...this.oiOhlcByTime.entries()],
+      timeframeList: [...this.timeframeStoreByRes.values()].map(snapshotTimeframeStore),
+      maValuesByResolution: [...this.maValuesByResolution.entries()].map(([resolution, valuesByTime]) => [
+        resolution,
+        [...valuesByTime.entries()],
+      ]),
+      volume24hByResolution: [...this.volume24hByResolution.entries()].map(([resolution, valuesByTime]) => [
+        resolution,
+        [...valuesByTime.entries()],
+      ]),
+      mainResolution: this.mainResolution,
+    });
+  }
+
+  restoreSnapshot(value: unknown): void {
+    const snapshot = validateAndCloneRuntimeSnapshot(value);
+
+    this.positionById = new Map(snapshot.positionList.map((position) => [position.id, position]));
+    this.nextPositionId = snapshot.nextPositionId;
+    this.commissionByPositionId = new Map(snapshot.commissionByPositionId);
+    this.displayByPositionId = new Map(snapshot.displayByPositionId);
+    this.fundingByPositionId = new Map(snapshot.fundingByPositionId);
+    this.balance = snapshot.balance;
+    this.tradeList = snapshot.tradeList;
+    this.equityList = snapshot.equityList;
+    this.barHistory = snapshot.barHistory;
+    this.currentBarIndex = snapshot.currentBarIndex;
+    this.currentBar = snapshot.currentBar;
+    this.pendingOrderList = snapshot.pendingOrderList;
+    this.nextOrderId = snapshot.nextOrderId;
+    this.commission = snapshot.commission;
+    this.stopLossSlippagePercent = snapshot.stopLossSlippagePercent ?? 0;
+    this.totalCommission = snapshot.totalCommission;
+    this.totalFunding = snapshot.totalFunding;
+    this.fundingRateList = snapshot.fundingRateList;
+    this.fundingIndex = snapshot.fundingIndex;
+    this.applyFundingCost = snapshot.applyFundingCost;
+    this.params = snapshot.params;
+    this.rawConfig = snapshot.rawConfig;
+    this.eventList = snapshot.eventList;
+    this.auxSeriesData = deserializeAuxSeriesData(snapshot.auxSeriesData);
+    this.auxHistoryByKind = snapshot.auxHistoryByKind;
+    this.oiOhlcHistory = snapshot.oiOhlcHistory;
+    this.frozenOiHistoryLength = snapshot.oiOhlcHistory.length;
+    this.oiOhlcByTime = new Map(snapshot.oiOhlcByTime);
+    this.timeframeStoreByRes.clear();
+
+    for (const timeframeSnapshot of snapshot.timeframeList) {
+      this.timeframeStoreByRes.set(timeframeSnapshot.resolution, restoreTimeframeStore(timeframeSnapshot));
+    }
+
+    this.maValuesByResolution.clear();
+
+    for (const [resolution, valuesByTime] of snapshot.maValuesByResolution) {
+      this.maValuesByResolution.set(resolution, new Map(valuesByTime));
+    }
+
+    this.volume24hByResolution.clear();
+
+    for (const [resolution, valuesByTime] of snapshot.volume24hByResolution) {
+      this.volume24hByResolution.set(resolution, new Map(valuesByTime));
+    }
+
+    this.mainResolution = snapshot.mainResolution;
   }
 
   /**
@@ -418,9 +601,15 @@ export class StrategyRuntimeContext implements TradingEnv {
   // index-aligned with the frozen array (barHistory never contains the current bar), late OI visible.
   getOiOhlcHistory(count: number, resolution?: string): Array<OiOhlc | null> {
     if (resolution === undefined) {
-      if (this.oiProvider !== null) return this.barHistory.slice(-count).map((bar) => this.oiProvider!(bar.time));
+      const startIndex = Math.max(0, this.barHistory.length - count);
 
-      return this.oiOhlcHistory.slice(-count);
+      return this.barHistory.slice(startIndex).map((bar, offset) => {
+        const index = startIndex + offset;
+
+        if (index < this.frozenOiHistoryLength) return this.oiOhlcHistory[index] ?? null;
+
+        return this.oiProvider?.(bar.time) ?? this.oiOhlcHistory[index] ?? null;
+      });
     }
 
     const store = this.requireTimeframeStore(resolution);
@@ -682,13 +871,17 @@ export class StrategyRuntimeContext implements TradingEnv {
 
   private pushAuxHistoryFor(timeMs: number): void {
     for (const kind of AUX_KIND_LIST) {
-      if (kind === "oi" && this.oiProvider !== null) continue;
+      if (kind === "oi" && this.oiProvider !== null) {
+        this.auxHistoryByKind.oi.push(this.oiProvider(timeMs)?.close ?? null);
+        continue;
+      }
 
       const value = this.getAuxMapByKind(kind).get(timeMs);
       this.auxHistoryByKind[kind].push(value === undefined ? null : value);
     }
 
-    if (this.oiProvider === null) this.oiOhlcHistory.push(this.oiOhlcByTime.get(timeMs) ?? null);
+    const oiBar = this.oiProvider?.(timeMs) ?? this.oiOhlcByTime.get(timeMs) ?? null;
+    this.oiOhlcHistory.push(oiBar);
   }
 
   private getPositionById(positionId: string): Position | null {
@@ -715,7 +908,7 @@ export class StrategyRuntimeContext implements TradingEnv {
 
     const entryPrice = position.entryPrice;
     const runningBest = position.runningBest;
-    this.closePositionById({ positionId: position.id, exitPrice: position.stopLoss, exitReason: position.stopLossReason ?? "stop_loss", commissionType: "taker" });
+    this.closePositionById({ positionId: position.id, exitPrice: position.stopLoss, exitReason: position.stopLossReason ?? "stop_loss", commissionType: "taker", isStopLoss: true });
 
     if (this.strategy?.onOrderFill) {
       this.strategy.onOrderFill(
@@ -932,7 +1125,12 @@ export class StrategyRuntimeContext implements TradingEnv {
     const totalPositionCommission = entryCommission + exitCommission;
     const positionFunding = this.fundingByPositionId.get(positionId) ?? 0;
 
-    const pnl = this.calcPnl(position, exitPrice);
+    const rawPnl = this.calcPnl(position, exitPrice);
+    const slippage = args.isStopLoss && rawPnl < 0
+      ? position.sizeUsd * this.stopLossSlippagePercent / 100
+      : 0;
+    const slippagePercent = slippage / position.sizeUsd * 100;
+    const pnl = rawPnl - slippage;
     const pnlPercent = (pnl / position.sizeUsd) * 100;
 
     this.tradeList.push({
@@ -951,6 +1149,8 @@ export class StrategyRuntimeContext implements TradingEnv {
       tag: position.tag,
       commission: totalPositionCommission,
       funding: positionFunding,
+      slippage,
+      slippagePercent,
       netPnl: pnl - totalPositionCommission + positionFunding,
       display: this.displayByPositionId.get(positionId),
     });

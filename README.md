@@ -7,14 +7,18 @@ Stable contract between [strategy-player](https://github.com/solncebro/strategy-
 ## Install
 
 ```bash
-yarn add git+ssh://git@github.com:solncebro/strategy-player-sdk.git#v2.4.0
+yarn add @solncebro/strategy-player-sdk@^2.5.0
 ```
 
-For local development (when working on this SDK):
+Для местной разработки библиотеки:
 
 ```bash
-yarn add file:../strategy-player-sdk
+yarn build
+cp -R dist/. ../strategy-player/node_modules/@solncebro/strategy-player-sdk/dist/
+cp package.json ../strategy-player/node_modules/@solncebro/strategy-player-sdk/package.json
 ```
+
+Настройка проскальзывания стопа, снимки бумажного исполнителя и `raiseHistoryLimit` появились в 2.5.0; версия 2.4.0 и более ранние их не поддерживают.
 
 ## Quick start
 
@@ -61,6 +65,7 @@ Compile your strategy with `tsc` (or via esbuild bundling, which the player does
 - **`Bar`, `MaValues`, `Position`, `FilledOrder`, `PendingOrder`, `Trade`, `EquityPoint`, `BacktestEvent`, `BacktestColumnSpec`, `BacktestTooltip`** and other domain types.
 - **`Strategy.backtestColumns`** — optional extra columns for the backtest trades table; values via `env.setPositionDisplay()` → `Trade.display`.
 - **`API_VERSION`** — the SDK version your bundle was built against.
+- **`stopLossSlippagePercent`** — необязательная настройка исполнения и `MockTradingEnv`: от 0 до 100 процентов размера позиции, по умолчанию 0. Дополнительный расход возникает только при фактическом убыточном стопе и уже входит в прибыль сделки; положительные составляющие доступны через `Trade.slippage` и `Trade.slippagePercent`. Цены исполнения и комиссии не меняются. Старые снимки без настройки восстанавливаются с нулём; подробности — §5.1 в `behavior.md`.
 
 ## Subpath exports
 
@@ -69,6 +74,23 @@ Compile your strategy with `tsc` (or via esbuild bundling, which the player does
 | `@solncebro/strategy-player-sdk` | Strategy code (types + `defineStrategy`) |
 | `@solncebro/strategy-player-sdk/runtime` | Backtest runner (player only — `StrategyRuntimeContext`) |
 | `@solncebro/strategy-player-sdk/testing` | Unit tests for strategies (`MockTradingEnv`) |
+| `@solncebro/strategy-player-sdk/live` | Live and paper runners, including durable paper snapshots |
+
+`PaperStrategyRunner.getSnapshot()` returns a versioned `PaperRunnerSnapshot`. Its runner-owned
+fields are JSON-serializable; the strategy's optional state snapshot is copied as is, so keeping it
+JSON-serializable is the strategy's responsibility. It includes the complete paper runtime, the
+strategy state, event-drain position, resolution, initialization state, and incremental 24-hour
+volume series. Persist it only after the bar and its host-side effects have completed. A fresh runner
+can resume with `restoreSnapshot(snapshot)`. Restore validates the complete value before changing
+runner state and rejects unsupported versions, a different resolution, non-finite numbers in the
+runner-owned fields, duplicate identifiers, and inconsistent time or counter state. The external
+open-interest provider is intentionally not serialized; already observed open-interest history is
+stored in the snapshot. After restoring and replaying missed bars, a live host can call
+`setParams(params)` to reconnect its mutable shared parameter source. `StrategyRuntimeContext` offers
+the same `getSnapshot()` / `restoreSnapshot()` / `setParams()` for its own state
+(`StrategyRuntimeSnapshot`). Details — §3.1 in `behavior.md`.
+
+`LiveStrategyRunner.raiseHistoryLimit(count)` increases the retained price and open-interest history capacity without resetting existing history. The count must be a positive safe integer; a smaller count leaves the current capacity unchanged. Call it before processing additional bars when management needs a longer history.
 
 ## Behavior specification
 
@@ -102,4 +124,4 @@ describe("my strategy", () => {
 
 ## Versioning
 
-Current release is `v2.4.0`. Future `v2.x` releases add optional methods/fields only — never break or remove. Breaking changes ship in the next major with a migration guide. `v2.1.0` is the first `2.x` tag (`v2.0.0` was never published) and carries the breaking renames and live-port changes listed in [`CHANGELOG.md`](./CHANGELOG.md), including a migration guide from `v1.8.0`.
+Текущий выпуск — `2.5.0`. Выпуски `2.x` добавляют необязательные методы и поля; несовместимые изменения требуют следующей основной версии и руководства по переходу. Первый выпуск ветки `2.x` — `2.1.0` (`2.0.0` не выпускалась); изменения и переход с `1.8.0` описаны в [`CHANGELOG.md`](./CHANGELOG.md).

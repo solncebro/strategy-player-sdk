@@ -33,6 +33,7 @@ export type {
 } from "./types";
 
 export type { StrategySpec, TypedTradingEnv } from "./define-strategy";
+export type { PaperRunnerSnapshot, StrategyRuntimeSnapshot } from "./snapshot.types";
 export { defineStrategy } from "./define-strategy";
 
-export const API_VERSION = "2.4.0";
+export const API_VERSION = "2.5.0";

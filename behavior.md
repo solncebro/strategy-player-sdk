@@ -93,6 +93,36 @@ Once at the very end (after the last bar's `onBar`): `strategy.onEnd?(env)` → 
 
 Strategies are guaranteed to see `onOrderFill` before the same bar's `onBar` — the fill happens during `processBar`, `onBar` runs after.
 
+### 3.1. Paper runner snapshots
+
+The paper runner exposes `getSnapshot()` and `restoreSnapshot(snapshot)`. Snapshot version 1 is a
+checkpoint of runtime positions and pending orders, counters, bars, moving averages, auxiliary and
+open-interest history, multi-timeframe state, volume series, account balance, commission and funding
+accounting, the stop-loss slippage setting (§5.1), trades, equity, events, effective parameters,
+strategy state, and the event-drain cursor. The runner's own fields are JSON-serializable and
+validated once per snapshot or restore; the strategy state is deep-copied as is, without checking its
+values, so keeping it JSON-serializable is the strategy's responsibility. Returned and restored values
+are deep copies. `StrategyRuntimeContext` exposes the same `getSnapshot()` / `restoreSnapshot()` for
+its own part (`StrategyRuntimeSnapshot`, also version 1); taking it throws when the runtime state holds
+a non-finite number (for example in parameters, raw config, trade display values or events).
+
+Restoration validates the whole checkpoint before changing the runner. Restoring an initialized
+checkpoint into a runner whose strategy has not been initialized calls `Strategy.init` once on that
+fresh instance, before the runtime state is restored, so the checkpoint replaces whatever `init` did to
+the runtime. When the strategy supplied a state snapshot, it must also supply
+`restoreStateSnapshot`. A checkpoint taken under a different `resolution` label is rejected. The host
+must recreate external services such as an open-interest provider; the provider itself is not part of
+the checkpoint, while values observed before the checkpoint remain frozen in its history: after a
+restore, `getOiOhlcHistory()` / `getAuxHistory("oi")` (main resolution) return the saved values for
+bars that were already in history and query the provider only for later bars; when the provider has
+no value for a later bar, the value recorded when that bar entered history is returned.
+
+After restoration and any missed-bar replay, `PaperStrategyRunner.setParams(params)` replaces the
+snapshot's plain parameter copy with the host's live parameter source. The runner keeps that object by
+reference, matching constructor behavior, so later host-side parameter updates are visible to the
+strategy. Taking a snapshot still captures an independent plain copy, including enumerable inherited
+properties. `StrategyRuntimeContext.setParams(params)` behaves the same way.
+
 ---
 
 ## 4. Fill priority inside processBar
@@ -109,7 +139,7 @@ Within (2), each pending order is checked exactly once per bar:
 - `stop sell` triggers when `bar.low ≤ price`,
 - `stop buy` triggers when `bar.high ≥ price`.
 
-Fill price is always `order.price`, not the bar OHLC. (Slippage isn't modeled in v1.0.)
+Fill price is always `order.price`, not the bar OHLC. Денежная стоимость проскальзывания стопа описана в §5.1; она не изменяет цену исполнения.
 
 ### Entry-candle stop-loss (limit fills)
 
@@ -152,11 +182,25 @@ Each `Trade` records its **total** commission (entry + exit) in `Trade.commissio
 netPnl = pnl - commission + funding
 ```
 
-`Trade.pnlPercent` is the **price-move percent** of the position, independent of notional size:
+`Trade.pnlPercent` is the position return after the optional stop-loss slippage cost, independent of notional size:
 ```
-pnlPercent = (pnl / sizeUsd) * 100        // ≈ (exit - entry) / entry * 100 for long
+pnlPercent = (pnl / sizeUsd) * 100
 ```
 It is comparable across symbols of any price (it is **not** divided by `entryPrice` a second time, and **not** a ROI-of-deposit figure).
+
+---
+
+## 5.1. Проскальзывание убыточного стопа
+
+`BacktestContextOptions.stopLossSlippagePercent`, `BacktestConfig.stopLossSlippagePercent` и одноимённая настройка `MockTradingEnvOptions` задают стоимость проскальзывания в процентах от полного размера закрываемой позиции. Допустимы только конечные числа от 0 до 100 включительно. В исполнителе и при восстановлении старого снимка без этого поля применяется 0.
+
+Расход начисляется только при фактическом срабатывании защитного стопа, если исходная прибыль от изменения цены строго отрицательна. Произвольная причина выхода и метка позиции не участвуют в проверке. Безубыточный и прибыльный стопы, обычное рыночное закрытие, закрытие по целевой цене и принудительное завершение данных расхода не создают, даже если комиссии делают итог убыточным.
+
+Стоимость равна размеру закрываемой позиции, умноженному на выбранный процент и делённому на 100. Например, при размере 1000, исходном убытке 100 и настройке 3% дополнительный расход равен 30: прибыль сделки становится −130, процент прибыли — −13%. При нескольких позициях расчёт ведётся отдельно по каждой действительно закрытой позиции; открытый остаток в расчёт не входит.
+
+`Trade.slippage` хранит положительную денежную стоимость, `Trade.slippagePercent` — её положительную долю от размера позиции в процентах. Эти значения уже вычтены из `pnl` и `pnlPercent`; `netPnl` по-прежнему равен `pnl - commission + funding`, без повторного вычитания. Новые сделки записывают оба значения явно, в том числе 0; отсутствие этих необязательных полей в старых сделках трактуется как 0. `BacktestMetrics.totalSlippage` предназначен для суммы расходов, вычисляемой приложением по сделкам.
+
+Цена стопа, цена исполнения и расчёт комиссии не меняются. Баланс уменьшается до вызова `onOrderFill`; точка капитала текущей свечи уже учитывает расход. На свече входа лимитной заявки действует то же правило. Снимки состояния сохраняют выбранный процент и уже рассчитанные составляющие сделок; восстановление не начисляет их повторно.
 
 ---
 
@@ -436,7 +480,7 @@ The strategy itself **does not know which environment it runs in**. Both adapter
 ## 16. What the SDK does NOT cover (yet)
 
 - Cross-symbol references (single-symbol per backtest run in v1.x).
-- Slippage / partial fills / market impact.
+- Изменение цены исполнения из-за проскальзывания, частичные исполнения и влияние на рынок. Отдельная денежная стоимость убыточного стопа поддерживается согласно §5.1.
 - Built-in indicator helpers (RSI, ATR, EMA, Bollinger). Compute them yourself using `getHistory(N)` (with or without resolution).
 - Order book snapshots / trades tape.
 
@@ -450,7 +494,7 @@ Higher-timeframe references — added in `v1.1` (see §11.1). Params validation 
 
 Runs the SAME strategy code outside the backtest player:
 
-- **`PaperStrategyRunner`** — the exact backtest runtime fed with live closed bars ("real-time backtest"). Fills/SL/TP/commission semantics are identical to the player. `feedClosedBar(bar, maValues?)` + `drainNewEventList()` for incremental event forwarding (notifications, journaling).
+- **`PaperStrategyRunner`** — the exact backtest runtime fed with live closed bars ("real-time backtest"). Fills/SL/TP/commission semantics are identical to the player. `feedClosedBar(bar, maValues?)` + `drainNewEventList()` for incremental event forwarding (notifications, journaling). `getSnapshot()` / `restoreSnapshot()` / `setParams()` checkpoint and resume the whole paper runtime — see §3.1. Accepts `MockTradingEnvOptions`, including `stopLossSlippagePercent` (§5.1).
 - **`LiveStrategyRunner`** — executes the strategy against a real exchange through a **`LiveExecutionPort`** the host bot implements (place/cancel entry limit, replace/cancel stop-loss & take-profit, market close + fill notifications back into the runner). One runner = one symbol+direction.
   - **Desired-state sync**: the strategy's synchronous TradingEnv calls mutate local books; after every bar / fill handler the runner diffs the desired state against the exchange-known state and issues port operations (cancels → entry placements → market closes → protective replaces).
   - **Position aggregation**: the strategy holds N small positions (one per limit fill, as in the player) while the exchange holds ONE netted position — protective orders sync as ONE logical order for the total size, physically a SET of exchange orders when the size exceeds the exchange's per-order cap (the port owns the splitting; the runner tracks the piece id list via `getStopLossExchangeOrderIdList`/`getTakeProfitExchangeOrderIdList`). The strategy must keep one uniform protective price across its positions; the last `setStopLoss`/`setTakeProfit` price wins.
@@ -460,13 +504,13 @@ Runs the SAME strategy code outside the backtest player:
   - **A finished/emptied position cancels the remaining ladder in the same sync**: `handleStopLossFilled`, `handleTakeProfitFilled`, `handleExternalPositionClose`, and any strategy-driven close that empties the book (`closePosition`/`closeAllPositions`) request-cancel every remaining entry order immediately, instead of leaving the tail for the strategy's next-bar cleanup.
   - **`cancelOrder` confirms against the exchange**: an order not yet placed is dropped locally right away; a placed order is only MARKED for cancellation and leaves the book once the port confirms the cancel in `sync()` — a cancel lost to a transient failure keeps the order tracked and retries every cycle instead of orphaning it.
   - **Protective coverage watchdog hooks**: `resyncProtectiveOrders()` invalidates and immediately re-syncs the protective sets (for a host's coverage watchdog to heal a detected deficit on its own cadence instead of waiting for the next bar); `setProtectiveSyncHold(isHeld)` freezes protective REPLACE placements while a protective exit is being finalized (cancels still run).
-  - **`oiProvider`** (`LiveStrategyRunnerOptions.oiProvider`): a host-supplied read-through OI source keyed by bar open time. When set, `getOiOhlc`/`getOiClose`/`getOiOhlcHistory`/`getAuxHistory("oi")` resolve through it at CALL time instead of the runner's own frozen series, and the snapshot omits `oiHistory`/`currentOiBar`. `PaperStrategyRunner`/`MockTradingEnv` accept the same option.
+  - **`oiProvider`** (`LiveStrategyRunnerOptions.oiProvider`): a host-supplied read-through OI source keyed by bar open time. When set, `getOiOhlc`/`getOiClose`/`getOiOhlcHistory`/`getAuxHistory("oi")` resolve through it at CALL time instead of the runner's own frozen series, and the snapshot omits `oiHistory`/`currentOiBar`. `PaperStrategyRunner`/`MockTradingEnv` accept the same option; there, a bar whose provider value is missing at call time falls back to the value recorded when the bar entered history, and after a paper snapshot restore the bars already in history keep their saved values (§3.1).
   - **24h turnover outside the player**: `feedClosedBar`/`catchUpBar` take an optional 4th `volume24hUsd?: number` — the host-supplied 24h quote volume of the closed bar (the exchange feed is the only one who knows it). `LiveStrategyRunner.getVolume24h()` returns it for the current bar, `null` when the host omits it. `PaperStrategyRunner` instead feeds it into the runtime's own volume series bar by bar (the player loads a whole series upfront), registered under `MockTradingEnvOptions.resolution` (default `"live"`) so both `getVolume24h()` and `getVolume24h(resolution)` resolve exactly as in the player.
   - **Real fill price, not the limit target**: a live limit fill reported through `handleEntryOrderFilled` may carry the exchange's volume-weighted `avgFillPrice`; the runner books the position — `entryPrice`, `contracts`, `runningBest`, and the `onOrderFill` price — at that fill price, falling back to the order's limit price only when it is omitted. A resting limit can fill better than its level (the market ran past it before the order landed), so every average-entry-derived level (stop, take, journal) anchors to the real fill, not the target. Backtest/paper omit it — fills there happen exactly at the limit price.
   - **Protective reason forwarding**: the runner passes the active stop level's machine reason code (§4, e.g. `stop_loss_emergency|15`) to `LiveExecutionPort.replaceStopLoss` (`reason`), so a host port can recognise entry-anchored levels and re-derive their price from the exchange's own average entry instead of trusting the strategy's book price.
   - **TP semantics mirror the player**: `handleTakeProfitFilled` does NOT call `onOrderFill`; the strategy reconciles via `getPositionList()` on the next bar.
   - **Catch-up mode** (`startCatchUp`/`completeCatchUp`): replay history through the strategy without touching the exchange, then sync only the final desired state — for manual late entries and restart recovery.
-  - **Snapshot/restore** (`getSnapshot`/`restoreSnapshot`): persists the order/position books, the rolling bar/OI history + current bar/MA, and the optional `Strategy.getStateSnapshot()`/`restoreStateSnapshot()` payload, so a host can resume after a restart with `getCurrentBar()`/`getHistory(N)`/`getMaValues`/OI accessors working **immediately** — no warm-up replay required. The bar context is bounded by the runner's `historyLimit`. (Backward-compat: a snapshot taken by an older SDK without bar context restores the books only; then `getCurrentBar()` throws until the first `feedClosedBar`/`catchUpBar`, exactly as before.)
+  - **Snapshot/restore** (`getSnapshot`/`restoreSnapshot`): persists the order/position books, the rolling bar/OI history + current bar/MA, and the optional `Strategy.getStateSnapshot()`/`restoreStateSnapshot()` payload, so a host can resume after a restart with `getCurrentBar()`/`getHistory(N)`/`getMaValues`/OI accessors working **immediately** — no warm-up replay required. The bar context is bounded by the runner's `historyLimit`; `raiseHistoryLimit(count)` grows that capacity at run time without resetting the accumulated bar/OI history (a positive safe integer is required; a smaller count leaves the capacity unchanged). (Backward-compat: a snapshot taken by an older SDK without bar context restores the books only; then `getCurrentBar()` throws until the first `feedClosedBar`/`catchUpBar`, exactly as before.)
   - **Idempotent bar feed**: `feedClosedBar`/`catchUpBar` skip a closed bar whose `time ≤` the last incorporated bar (no strategy run, no sync, no index advance). So a host that, after a restore, replays already-seen or missed klines via `catchUpBar`/`feedClosedBar` will **not** double its history or drift the bar index — restore and catch-up compose safely.
   - **Market entries in live ARE supported**: `openLong`/`openShort` record a desired market entry that the post-bar sync executes through the optional `LiveExecutionPort.openPositionMarket` (firing `onOrderFill` with `type: "market"`, emitting `market_entry_filled`). If the host's port does **not** implement `openPositionMarket`, `openLong`/`openShort` **throw immediately** — the entry is never silently dropped. Strategies that only use `placeLimitOrder` never touch this path.
   - Unsupported in live: MTF history (`getHistory(N, resolution)` returns `[]`), aux series (null), funding (null).
@@ -521,7 +565,7 @@ Runtime-neutral: the SDK runtime does not act on this field — the **player** r
 
 ## 20. Versioning promise
 
-`v1.0.0` froze the surface; `v1.1.0` MTF; `v1.2.0` params validation; `v1.3.0` custom trading env adapter; `v1.4.0` funding history in adapter options; `v1.5.0` multi-position market opens; `v1.6.0` `allowedResolutions`; `v1.7.0` `totalPnlPercent` + `applyFundingCost` + `pnlPercent` formula bugfix; `v1.8.0` strategy-declared backtest columns (`Strategy.backtestColumns` + `Trade.display` + `setPositionDisplay`); `v2.1.0` first `2.x` release — money fields renamed to `*Usd`, live protective orders became sets of exchange orders, `placeEntryOrder` returns a result object, `onBeforeLimitFill` removed, plus exit-reason labels, `oiProvider`, entry-notional splitting and the entry-candle stop-loss check (`v2.0.0` was never published; see CHANGELOG.md for the migration guide from `v1.8.0`); `v2.2.0` extends `getVolume24h` (24h turnover, `v2.1.0`'s player-only addition) to the live and paper runners via `volume24hUsd?` on `feedClosedBar`/`catchUpBar` plus `MockTradingEnvOptions.resolution?`; `v2.3.0` adds `LiveStrategyRunner.handleEntryOrderPartiallyFilled` (a partially filled live order books its position immediately and keeps the shrunken remainder resting under the same exchange id) plus the optional `LiveExecutionPort.placeEntryOrderList` batch-placement method (a whole ladder goes out in one exchange request when the port supports it); `v2.4.0` adds `PlaceEntryOrderDeferredResult` (`{ isDeferred: true }`) so a port can defer an entry placement ("not yet") without it counting as a rejection, letting a port pace a ladder onto the exchange one rung at a time. Future `v2.x` releases:
+`v1.0.0` froze the surface; `v1.1.0` MTF; `v1.2.0` params validation; `v1.3.0` custom trading env adapter; `v1.4.0` funding history in adapter options; `v1.5.0` multi-position market opens; `v1.6.0` `allowedResolutions`; `v1.7.0` `totalPnlPercent` + `applyFundingCost` + `pnlPercent` formula bugfix; `v1.8.0` strategy-declared backtest columns (`Strategy.backtestColumns` + `Trade.display` + `setPositionDisplay`); `v2.1.0` first `2.x` release — money fields renamed to `*Usd`, live protective orders became sets of exchange orders, `placeEntryOrder` returns a result object, `onBeforeLimitFill` removed, plus exit-reason labels, `oiProvider`, entry-notional splitting and the entry-candle stop-loss check (`v2.0.0` was never published; see CHANGELOG.md for the migration guide from `v1.8.0`); `v2.2.0` extends `getVolume24h` (24h turnover, `v2.1.0`'s player-only addition) to the live and paper runners via `volume24hUsd?` on `feedClosedBar`/`catchUpBar` plus `MockTradingEnvOptions.resolution?`; `v2.3.0` adds `LiveStrategyRunner.handleEntryOrderPartiallyFilled` (a partially filled live order books its position immediately and keeps the shrunken remainder resting under the same exchange id) plus the optional `LiveExecutionPort.placeEntryOrderList` batch-placement method (a whole ladder goes out in one exchange request when the port supports it); `v2.4.0` adds `PlaceEntryOrderDeferredResult` (`{ isDeferred: true }`) so a port can defer an entry placement ("not yet") without it counting as a rejection, letting a port pace a ladder onto the exchange one rung at a time; `v2.5.0` adds the optional `stopLossSlippagePercent` money cost of a losing stop (§5.1, zero by default, so existing calls keep their results), paper runner and runtime snapshots with `setParams` (§3.1), and `LiveStrategyRunner.raiseHistoryLimit`. Future `v2.x` releases:
 - **may** add new optional methods to `TradingEnv` (`method?(): T | null`),
 - **may** add new optional parameters to existing `TradingEnv` methods (`foo(a, b?: string)`),
 - **may** add new optional fields to existing types (`{ existing: ..., newField?: ... }`),
@@ -530,4 +574,4 @@ Runtime-neutral: the SDK runtime does not act on this field — the **player** r
 
 Breaking changes are reserved for the next major version and always ship with a migration guide.
 
-The constant `API_VERSION` exported from `@solncebro/strategy-player-sdk` reflects the SDK version your strategy was bundled against. The runtime can read it for audit / mismatch detection.
+The constant `API_VERSION` exported from `@solncebro/strategy-player-sdk` reflects the SDK version your strategy was bundled against and always equals the package version. The runtime can read it for audit / mismatch detection.
