@@ -13,7 +13,8 @@ import type {
   ReplaceProtectiveOrderArgs,
   ReplaceProtectiveOrderResult,
 } from "../src/live";
-import type { Bar, FilledOrder, Strategy } from "../src";
+import { computeIndicatorSeries } from "../src/indicators";
+import type { Bar, FilledOrder, IndicatorSpec, OiOhlc, Strategy } from "../src";
 
 interface PortCall {
   method: string;
@@ -1896,5 +1897,109 @@ describe("growing live history capacity", () => {
     const runner = new LiveStrategyRunner(makeLadderStrategy(), { port: new FakeExecutionPort() });
 
     expect(() => runner.raiseHistoryLimit(value)).toThrow(/positive integer/);
+  });
+});
+
+describe("LiveStrategyRunner host indicators", () => {
+  const specList: IndicatorSpec[] = [
+    { id: "sma", kind: "sma", period: { param: "smaPeriod", default: 3 } },
+    { id: "range", kind: "avgRangePercent", period: 4, direction: "long" },
+    { id: "oi", kind: "avgOiMovePercent", period: 4 },
+  ];
+
+  function makeBarList(count: number): Bar[] {
+    return Array.from({ length: count }, (_, i) => {
+      const close = 100 + Math.sin(i / 2) * 4 + i * 0.2;
+
+      return { time: (i + 1) * 1000, open: close - 0.3, high: close + 1 + (i % 3), low: close - 1 - (i % 2), close, volume: 5 };
+    });
+  }
+
+  function makeOi(bar: Bar, i: number): OiOhlc | undefined {
+    if (i % 5 === 2) return undefined;
+
+    return { time: bar.time, open: 500 + i, high: 600, low: 400, close: 500 + i * 2 };
+  }
+
+  it("matches computeIndicatorSeries on the same bar sequence", async () => {
+    const barList = makeBarList(25);
+    const oiByTime = new Map<number, OiOhlc>();
+    const seenList: Array<Record<string, number | null>> = [];
+    const strategy = makeLadderStrategy({
+      params: { smaPeriod: 5 },
+      requiredIndicators: specList,
+      onBar(_bar, _ma, env) {
+        seenList.push({
+          sma: env.getIndicator?.("sma") ?? null,
+          range: env.getIndicator?.("range") ?? null,
+          oi: env.getIndicator?.("oi") ?? null,
+        });
+      },
+    });
+    const runner = new LiveStrategyRunner(strategy, { port: new FakeExecutionPort() });
+
+    for (const [i, bar] of barList.entries()) {
+      const oi = makeOi(bar, i);
+
+      if (oi) oiByTime.set(bar.time, oi);
+      await runner.feedClosedBar(bar, undefined, oi);
+    }
+
+    const smaSeries = computeIndicatorSeries(specList[0], 5, barList);
+    const rangeSeries = computeIndicatorSeries(specList[1], 4, barList);
+    const oiSeries = computeIndicatorSeries(specList[2], 4, barList, oiByTime);
+
+    for (const [i, bar] of barList.entries()) {
+      expect(Object.is(seenList[i].sma, smaSeries.get(bar.time) ?? null)).toBe(true);
+      expect(Object.is(seenList[i].range, rangeSeries.get(bar.time) ?? null)).toBe(true);
+      expect(Object.is(seenList[i].oi, oiSeries.get(bar.time) ?? null)).toBe(true);
+    }
+
+    expect(seenList.at(-1)?.sma).not.toBeNull();
+  });
+
+  it("history includes the current bar, matches the series and pads unknown ids with null", async () => {
+    const barList = makeBarList(12);
+    const runner = new LiveStrategyRunner(makeLadderStrategy({ requiredIndicators: [specList[0]] }), { port: new FakeExecutionPort() });
+
+    for (const bar of barList) await runner.feedClosedBar(bar);
+
+    const smaSeries = computeIndicatorSeries(specList[0], 3, barList);
+    const expected = barList.slice(-4).map((bar) => smaSeries.get(bar.time) ?? null);
+
+    expect(runner.getIndicatorHistory("sma", 4)).toEqual(expected);
+    expect(runner.getIndicatorHistory("sma", 100)).toHaveLength(12);
+    expect(runner.getIndicatorHistory("missing", 3)).toEqual([null, null, null]);
+    expect(runner.getIndicator("missing")).toBeNull();
+  });
+
+  it("works with an oiProvider", async () => {
+    const barList = makeBarList(15);
+    const oiByTime = new Map<number, OiOhlc>();
+
+    for (const [i, bar] of barList.entries()) {
+      const oi = makeOi(bar, i);
+
+      if (oi) oiByTime.set(bar.time, oi);
+    }
+
+    const runner = new LiveStrategyRunner(makeLadderStrategy({ requiredIndicators: [specList[2]] }), {
+      port: new FakeExecutionPort(),
+      oiProvider: (time) => oiByTime.get(time) ?? null,
+    });
+
+    for (const bar of barList) await runner.feedClosedBar(bar);
+
+    const oiSeries = computeIndicatorSeries(specList[2], 4, barList, oiByTime);
+
+    expect(Object.is(runner.getIndicator("oi"), oiSeries.get(barList.at(-1)!.time) ?? null)).toBe(true);
+  });
+
+  it("refuses an explicit resolution", async () => {
+    const runner = new LiveStrategyRunner(makeLadderStrategy({ requiredIndicators: [specList[0]] }), { port: new FakeExecutionPort() });
+
+    await runner.feedClosedBar(makeBar(1000));
+
+    expect(() => runner.getIndicator("sma", "60")).toThrow(/not loaded/);
   });
 });

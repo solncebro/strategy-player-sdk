@@ -1,6 +1,6 @@
 {
   "name": "@solncebro/strategy-player-sdk",
-  "version": "2.5.0",
+  "version": "2.6.0",
   "private": false,
   "license": "MIT",
   "author": "solncebro",
@@ -15,6 +15,10 @@
     "./runtime": {
       "types": "./dist/runtime/index.d.ts",
       "default": "./dist/runtime/index.js"
+    },
+    "./indicators": {
+      "types": "./dist/indicators/index.d.ts",
+      "default": "./dist/indicators/index.js"
     },
     "./testing": {
       "types": "./dist/testing/index.d.ts",

@@ -1,7 +1,7 @@
 # strategy-player-sdk — Behavior Specification
 
 > **Audience:** authors of trading strategies who write code against `strategy-player-sdk`.
-> **Status:** Canonical. Pinned to `v2.1.0`. Evolves alongside the SDK; breaking changes are called out inline — see CHANGELOG.md for the full history and migration notes.
+> **Status:** Canonical. Pinned to `v2.6.0`. Evolves alongside the SDK; breaking changes are called out inline — see CHANGELOG.md for the full history and migration notes.
 >
 > Read this together with the TypeScript types in `src/types.ts` (or `dist/index.d.ts` after `yarn install`). Types alone tell you the **shape** of the API; this document tells you the **runtime semantics**.
 
@@ -37,6 +37,7 @@ interface Strategy {
   params: Record<string, ParamValue>;            // ParamValue = number | string | boolean
   allowedResolutions?: string[];                 // main TFs the strategy may run on (v1.6) — see §2.1
   requiredTimeframes?: Record<string, number>;   // resolution → warm-up bar count (v1.1)
+  requiredIndicators?: IndicatorSpec[];          // host-computed market series (v2.6) — see §20
   validateParams?(parsed: unknown): ParamsValidationResult;                 // v1.2 — see §14
   createTradingEnv?(innerEnv: TradingEnv, options: CreateTradingEnvOptions): TradingEnv; // v1.3 — see §15
 
@@ -47,7 +48,7 @@ interface Strategy {
 }
 ```
 
-Required: `name`, `version`, `params`, `onBar`. Optional: `init`, `onOrderFill`, `onEnd`, `allowedResolutions`, `requiredTimeframes`, `validateParams`, `createTradingEnv`.
+Required: `name`, `version`, `params`, `onBar`. Optional: `init`, `onOrderFill`, `onEnd`, `allowedResolutions`, `requiredTimeframes`, `requiredIndicators`, `validateParams`, `createTradingEnv`.
 
 The runtime validates these requirements when loading the strategy. Missing required fields cause the load to fail before the first bar is fed.
 
@@ -388,6 +389,8 @@ Note the **subtle difference**: `getHistory(N)` (main TF) excludes the current b
 | `getCurrentFundingRate()` | `number \| null` | most recent funding rate ≤ current bar |
 | `getRecentFundingRates(N)` | `number[]` | last up-to-N funding rates ≤ current bar |
 | `getAuxHistory(kind, N)` | `Array<number \| null>` | rolling history excluding current |
+| `getIndicator?(id, resolution?)` | `number \| null` | host-computed indicator value on the current bar, inclusive (v2.6, §20) |
+| `getIndicatorHistory?(id, count, resolution?)` | `Array<number \| null>` | last `count` values oldest→newest, including the current bar (v2.6, §20) |
 | `getParam(key, defaultValue)` | `ParamValue` | typed via `defineStrategy<TParams>` |
 | `getConfig()` | `Record<string, unknown>` | full raw JSON config object passed to the run |
 | `emitEvent(type, data)` | void | records an event with `currentBar.time` for visualization |
@@ -542,6 +545,10 @@ env.setPositionDisplay?.(pos.id, {
 
 These ride into `Trade.display` on close (exactly like `setPositionTag` → `Trade.tag`). The player renders columns generically from the schema + `Trade.display`; it does no formatting or decoding. Strategies that declare nothing show only the generic base columns. The strategy owns all formatting (percent, K/M/B, matched-range detection).
 
+### Parameter groups
+
+A strategy may declare `paramGroups?: StrategyParamGroup[]`, where each group is `{ title, params: [{ key, description?, values? }] }`. `key` is the leaf name of a parameter, `description` is one short human explanation, `values` lists the allowed values of an enumerated parameter in display order. Host UIs (for example the player's parameter sweep editor) use it to group and explain parameters. It is purely descriptive: the runtime never reads it and it never affects a run. Additive, optional.
+
 ---
 
 ## 19. Backtest chart indicators (per-resolution)
@@ -563,9 +570,54 @@ Runtime-neutral: the SDK runtime does not act on this field — the **player** r
 
 ---
 
-## 20. Versioning promise
+## 20. Infrastructure-provided indicators — v2.6
 
-`v1.0.0` froze the surface; `v1.1.0` MTF; `v1.2.0` params validation; `v1.3.0` custom trading env adapter; `v1.4.0` funding history in adapter options; `v1.5.0` multi-position market opens; `v1.6.0` `allowedResolutions`; `v1.7.0` `totalPnlPercent` + `applyFundingCost` + `pnlPercent` formula bugfix; `v1.8.0` strategy-declared backtest columns (`Strategy.backtestColumns` + `Trade.display` + `setPositionDisplay`); `v2.1.0` first `2.x` release — money fields renamed to `*Usd`, live protective orders became sets of exchange orders, `placeEntryOrder` returns a result object, `onBeforeLimitFill` removed, plus exit-reason labels, `oiProvider`, entry-notional splitting and the entry-candle stop-loss check (`v2.0.0` was never published; see CHANGELOG.md for the migration guide from `v1.8.0`); `v2.2.0` extends `getVolume24h` (24h turnover, `v2.1.0`'s player-only addition) to the live and paper runners via `volume24hUsd?` on `feedClosedBar`/`catchUpBar` plus `MockTradingEnvOptions.resolution?`; `v2.3.0` adds `LiveStrategyRunner.handleEntryOrderPartiallyFilled` (a partially filled live order books its position immediately and keeps the shrunken remainder resting under the same exchange id) plus the optional `LiveExecutionPort.placeEntryOrderList` batch-placement method (a whole ladder goes out in one exchange request when the port supports it); `v2.4.0` adds `PlaceEntryOrderDeferredResult` (`{ isDeferred: true }`) so a port can defer an entry placement ("not yet") without it counting as a rejection, letting a port pace a ladder onto the exchange one rung at a time; `v2.5.0` adds the optional `stopLossSlippagePercent` money cost of a losing stop (§5.1, zero by default, so existing calls keep their results), paper runner and runtime snapshots with `setParams` (§3.1), and `LiveStrategyRunner.raiseHistoryLimit`. Future `v2.x` releases:
+**Principle.** The strategy core must not compute market series (moving averages, average candle range, average open-interest move). The host computes them with the SDK indicator library, `@solncebro/strategy-player-sdk/indicators`, and serves them through the environment. Backtest, paper and live then read the same numbers produced by the same formulas, and the strategy contains no second copy of them.
+
+### Declaration
+
+```typescript
+requiredIndicators: [
+  { id: "trend",   kind: "sma",              period: 200 },
+  { id: "range",   kind: "avgRangePercent",  period: { param: "averagePeriod", default: 20 }, direction: "short" },
+  { id: "oiMove",  kind: "avgOiMovePercent", period: { param: "averagePeriod", default: 20 } },
+  { id: "dayTrend", kind: "sma",             period: 50, resolution: "1D" }, // secondary TF — also list it in requiredTimeframes
+]
+```
+
+- `id` is unique; `kind` is `"sma"`, `"avgRangePercent"` or `"avgOiMovePercent"`.
+- `period` is a fixed number or `{ param, default }`: the host reads the strategy param named `param` (falling back to `default` when absent or not a number). The result must be a positive integer, otherwise the host throws a readable error at start-up.
+- `resolution` (optional) selects a secondary timeframe; omitted = the main resolution.
+- `direction` (`avgRangePercent` only): `"short"` (default) divides the candle range by the high, `"long"` by the low.
+
+### Reading
+
+- `env.getIndicator(id, resolution?)` — the value **on the current bar, inclusive** (the bar `onBar` is being called for), or `null` while warming up, for an unknown id or when no value exists.
+- `env.getIndicatorHistory(id, count, resolution?)` — the last `count` values, oldest→newest, **including** the current bar; a missing value is `null`; the array is shorter than `count` only when fewer bars exist.
+- Both are optional methods of `TradingEnv` (feature-detect with `env.getIndicator?.(...)`).
+- With a secondary `resolution` the value belongs to the **last fully closed bar** of that timeframe (look-ahead protection of §11.1). Reading a timeframe that is not loaded throws.
+
+### Window semantics
+
+The value on bar `i` is computed from a window that ends at bar `i` **inclusive**:
+
+- `sma` — the arithmetic mean of the last `period` closes (summed oldest to newest, divided by `period`). Fewer than `period` bars → `null`.
+- `avgRangePercent` — take the last `period + 1` bars; keep the non-null ones; fewer than `period` → `null`; take the last `period` and compute the incremental mean of `rangePercent = (high - low) / (direction === "long" ? low : high) * 100` (`average += (rangePercent - average) / (n + 1)`). Any bar with `open` not finite or `<= 0`, or a range that is invalid (`low <= 0`, `high < low`, not finite) → `null`.
+- `avgOiMovePercent` — take the last `period + 1` open-interest candles aligned with the bars (a missing candle is `null`); keep the non-null ones; fewer than `period` → `null`; take the last `period` and compute the mean of `|open - close| / open * 100`. A candle with `open <= 0` or a non-finite value → `null`.
+
+No running sums or other algebraic shortcuts are used: all environments evaluate the same function (`evaluateIndicatorWindow`), so results are bit-identical. To read a baseline that excludes the current bar, take the value of the previous bar (`getIndicatorHistory(id, 2)[0]`).
+
+### Per environment
+
+- **Backtest player:** computes full series with `computeIndicatorSeries(spec, period, barList, oiOhlcByTime)` and registers them with `StrategyRuntimeContext.setIndicatorSeries(resolution, id, seriesByTime)`.
+- **`MockTradingEnv` / `PaperStrategyRunner`:** keep a rolling accumulator per main-timeframe spec (`createRollingIndicator`) fed in `feedBar`, `feedClosedBar` and — for warm-up without running the strategy — `catchUpBar`. Open interest comes from `options.auxSeriesData.oiOhlcByTime`, the runtime's injected candles or the `oiProvider`. Secondary-timeframe specs are computed once from `timeframeDataList`; without matching data they are ignored (`getIndicator` returns `null`). **Known limitation:** the accumulators are not part of a paper snapshot — after `restoreSnapshot` they are empty and values reappear after `period + 1` fresh bars.
+- **`LiveStrategyRunner`:** evaluates lazily on every call, from its own bar history (current bar included) and open-interest candles, with the same function; no caching. The live runner carries a single unnamed timeframe, so an explicit `resolution` argument throws `Timeframe "…" is not loaded`; secondary-timeframe specs are not served live.
+
+---
+
+## 21. Versioning promise
+
+`v1.0.0` froze the surface; `v1.1.0` MTF; `v1.2.0` params validation; `v1.3.0` custom trading env adapter; `v1.4.0` funding history in adapter options; `v1.5.0` multi-position market opens; `v1.6.0` `allowedResolutions`; `v1.7.0` `totalPnlPercent` + `applyFundingCost` + `pnlPercent` formula bugfix; `v1.8.0` strategy-declared backtest columns (`Strategy.backtestColumns` + `Trade.display` + `setPositionDisplay`); `v2.1.0` first `2.x` release — money fields renamed to `*Usd`, live protective orders became sets of exchange orders, `placeEntryOrder` returns a result object, `onBeforeLimitFill` removed, plus exit-reason labels, `oiProvider`, entry-notional splitting and the entry-candle stop-loss check (`v2.0.0` was never published; see CHANGELOG.md for the migration guide from `v1.8.0`); `v2.2.0` extends `getVolume24h` (24h turnover, `v2.1.0`'s player-only addition) to the live and paper runners via `volume24hUsd?` on `feedClosedBar`/`catchUpBar` plus `MockTradingEnvOptions.resolution?`; `v2.3.0` adds `LiveStrategyRunner.handleEntryOrderPartiallyFilled` (a partially filled live order books its position immediately and keeps the shrunken remainder resting under the same exchange id) plus the optional `LiveExecutionPort.placeEntryOrderList` batch-placement method (a whole ladder goes out in one exchange request when the port supports it); `v2.4.0` adds `PlaceEntryOrderDeferredResult` (`{ isDeferred: true }`) so a port can defer an entry placement ("not yet") without it counting as a rejection, letting a port pace a ladder onto the exchange one rung at a time; `v2.5.0` adds the optional `stopLossSlippagePercent` money cost of a losing stop (§5.1, zero by default, so existing calls keep their results), paper runner and runtime snapshots with `setParams` (§3.1), and `LiveStrategyRunner.raiseHistoryLimit`; `v2.6.0` adds host-computed indicators (§20: `Strategy.requiredIndicators`, `TradingEnv.getIndicator` / `getIndicatorHistory`, the `./indicators` subpath). Future `v2.x` releases:
 - **may** add new optional methods to `TradingEnv` (`method?(): T | null`),
 - **may** add new optional parameters to existing `TradingEnv` methods (`foo(a, b?: string)`),
 - **may** add new optional fields to existing types (`{ existing: ..., newField?: ... }`),

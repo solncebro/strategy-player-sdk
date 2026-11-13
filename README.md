@@ -7,7 +7,7 @@ Stable contract between [strategy-player](https://github.com/solncebro/strategy-
 ## Install
 
 ```bash
-yarn add @solncebro/strategy-player-sdk@^2.5.0
+yarn add @solncebro/strategy-player-sdk@^2.6.0
 ```
 
 Для местной разработки библиотеки:
@@ -67,12 +67,32 @@ Compile your strategy with `tsc` (or via esbuild bundling, which the player does
 - **`API_VERSION`** — the SDK version your bundle was built against.
 - **`stopLossSlippagePercent`** — необязательная настройка исполнения и `MockTradingEnv`: от 0 до 100 процентов размера позиции, по умолчанию 0. Дополнительный расход возникает только при фактическом убыточном стопе и уже входит в прибыль сделки; положительные составляющие доступны через `Trade.slippage` и `Trade.slippagePercent`. Цены исполнения и комиссии не меняются. Старые снимки без настройки восстанавливаются с нулём; подробности — §5.1 в `behavior.md`.
 
+- **`Strategy.requiredIndicators`** — market series the host computes with the shared indicator library; the strategy only reads them (v2.6, `behavior.md` §20):
+
+  ```typescript
+  export default defineStrategy({
+    name: "My Strategy",
+    version: "1.0.0",
+    params: { averagePeriod: 20 },
+    requiredIndicators: [
+      { id: "trend", kind: "sma", period: 200 },
+      { id: "range", kind: "avgRangePercent", period: { param: "averagePeriod", default: 20 } },
+    ],
+    onBar(bar, _ma, env) {
+      const trend = env.getIndicator?.("trend"); // value on the current bar, null while warming up
+      if (trend === null || trend === undefined) return;
+      // ...
+    },
+  });
+  ```
+
 ## Subpath exports
 
 | Import path | Use for |
 |---|---|
 | `@solncebro/strategy-player-sdk` | Strategy code (types + `defineStrategy`) |
 | `@solncebro/strategy-player-sdk/runtime` | Backtest runner (player only — `StrategyRuntimeContext`) |
+| `@solncebro/strategy-player-sdk/indicators` | Shared indicator formulas (`computeIndicatorSeries`, `createRollingIndicator`, `evaluateIndicatorWindow`) used by the host to serve `Strategy.requiredIndicators` |
 | `@solncebro/strategy-player-sdk/testing` | Unit tests for strategies (`MockTradingEnv`) |
 | `@solncebro/strategy-player-sdk/live` | Live and paper runners, including durable paper snapshots |
 
@@ -124,4 +144,4 @@ describe("my strategy", () => {
 
 ## Versioning
 
-Текущий выпуск — `2.5.0`. Выпуски `2.x` добавляют необязательные методы и поля; несовместимые изменения требуют следующей основной версии и руководства по переходу. Первый выпуск ветки `2.x` — `2.1.0` (`2.0.0` не выпускалась); изменения и переход с `1.8.0` описаны в [`CHANGELOG.md`](./CHANGELOG.md).
+Текущий выпуск — `2.6.0`. Выпуски `2.x` добавляют необязательные методы и поля; несовместимые изменения требуют следующей основной версии и руководства по переходу. Первый выпуск ветки `2.x` — `2.1.0` (`2.0.0` не выпускалась); изменения и переход с `1.8.0` описаны в [`CHANGELOG.md`](./CHANGELOG.md).

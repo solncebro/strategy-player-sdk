@@ -44,6 +44,7 @@ export class PaperStrategyRunner extends MockTradingEnv {
   catchUpBar(bar: Bar, maValues?: MaValues, oiBar?: OiOhlc, volume24hUsd?: number): void {
     if (oiBar) this.getRuntime().setOiOhlc(bar.time, oiBar);
     this.rememberVolume24h(bar.time, volume24hUsd);
+    this.feedIndicators(bar);
     this.getRuntime().processBar(bar, maValues ?? ZERO_MA);
   }
 
@@ -111,6 +112,7 @@ export class PaperStrategyRunner extends MockTradingEnv {
     if (snapshot.initialized && !this.initialized) this.strategy.init?.(this.getRuntime());
 
     this.getRuntime().restoreSnapshot(snapshot.runtimeSnapshot);
+    this.resetIndicators();
     this.volume24hByTime = new Map(snapshot.volume24hByTime);
 
     if (this.volume24hByTime.size > 0) {

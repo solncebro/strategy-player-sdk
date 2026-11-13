@@ -12,6 +12,8 @@ import type {
   Strategy,
   TradingEnv,
 } from "../types";
+import { evaluateIndicatorWindow } from "../indicators/evaluate";
+import { resolveIndicatorPeriod } from "../indicators/resolve";
 import type {
   BookEntryFillArgs,
   CancelEntryOrderArgs,
@@ -746,6 +748,53 @@ export class LiveStrategyRunner implements TradingEnv {
     }
 
     return [];
+  }
+
+  /**
+   * Host-computed indicator on the current bar, evaluated lazily from the runner's own bar/open-interest
+   * history by the same function the backtest uses (no caching). The live runner carries one unnamed
+   * timeframe, so an explicit `resolution` is never served.
+   */
+  getIndicator(id: string, resolution?: string): number | null {
+    return this.getIndicatorHistory(id, 1, resolution)[0] ?? null;
+  }
+
+  getIndicatorHistory(id: string, count: number, resolution?: string): Array<number | null> {
+    if (resolution !== undefined) {
+      throw new Error(`Timeframe "${resolution}" is not loaded. The live runner serves its single feed timeframe only.`);
+    }
+
+    const spec = (this.strategy.requiredIndicators ?? []).find((entry) => entry.id === id && entry.resolution === undefined);
+
+    if (!this.currentBar || count <= 0) return [];
+
+    if (!spec) return new Array<number | null>(Math.min(count, this.barHistory.length + 1)).fill(null);
+
+    const period = resolveIndicatorPeriod(spec, (key, defaultValue) => this.getParam(key, defaultValue));
+    const barList = [...this.barHistory, this.currentBar];
+    const oiList = this.buildAlignedOiList(barList);
+    const startIndex = Math.max(0, barList.length - count);
+    const valueList: Array<number | null> = [];
+
+    for (let index = startIndex; index < barList.length; index++) {
+      const windowStart = Math.max(0, index - period);
+
+      valueList.push(
+        evaluateIndicatorWindow(spec, period, barList.slice(windowStart, index + 1), oiList.slice(windowStart, index + 1)),
+      );
+    }
+
+    return valueList;
+  }
+
+  // Open-interest candles index-aligned with `barList` (the provider resolves by bar time; the legacy
+  // series is right-aligned and padded with null on the left when shorter).
+  private buildAlignedOiList(barList: Bar[]): Array<OiOhlc | null> {
+    if (this.oiProvider !== null) return barList.map((bar) => this.oiProvider!(bar.time));
+
+    const tailList = [...this.oiHistory, this.currentOiBar].slice(-barList.length);
+
+    return [...new Array<OiOhlc | null>(barList.length - tailList.length).fill(null), ...tailList];
   }
 
   getMaValues(_resolution: string): MaValues {

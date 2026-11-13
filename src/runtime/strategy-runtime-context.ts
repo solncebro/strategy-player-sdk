@@ -229,6 +229,8 @@ export class StrategyRuntimeContext implements TradingEnv {
     Map<number, MaValues>
   >();
   private readonly volume24hByResolution = new Map<string, Map<number, number>>();
+  /** resolution → indicator id → bar open time → value (host-computed, see Strategy.requiredIndicators). */
+  private readonly indicatorSeriesByResolution = new Map<string, Map<string, Map<number, number>>>();
   private mainResolution: string | null = null;
 
   constructor(initialBalance: number, options?: BacktestContextOptions) {
@@ -398,6 +400,105 @@ export class StrategyRuntimeContext implements TradingEnv {
     mapByTime: Map<number, number>,
   ): void {
     this.volume24hByResolution.set(resolution, mapByTime);
+  }
+
+  /** Register a full indicator series (backtest): bar open time → value; warm-up bars are simply absent. */
+  setIndicatorSeries(resolution: string, id: string, seriesByTime: Map<number, number>): void {
+    let seriesById = this.indicatorSeriesByResolution.get(resolution);
+
+    if (!seriesById) {
+      seriesById = new Map();
+      this.indicatorSeriesByResolution.set(resolution, seriesById);
+    }
+
+    seriesById.set(id, seriesByTime);
+  }
+
+  /**
+   * Write one indicator value (mock/paper feeds, one bar at a time). `null` stores nothing and removes a
+   * previous value for that time, so a re-fed bar never keeps a stale number.
+   */
+  setIndicatorValue(resolution: string, id: string, time: number, value: number | null): void {
+    let seriesById = this.indicatorSeriesByResolution.get(resolution);
+
+    if (!seriesById) {
+      seriesById = new Map();
+      this.indicatorSeriesByResolution.set(resolution, seriesById);
+    }
+
+    let seriesByTime = seriesById.get(id);
+
+    if (!seriesByTime) {
+      seriesByTime = new Map();
+      seriesById.set(id, seriesByTime);
+    }
+
+    if (value === null) {
+      seriesByTime.delete(time);
+
+      return;
+    }
+
+    seriesByTime.set(time, value);
+  }
+
+  /** Open-interest candle of a main-resolution bar time, without side effects (null when unknown). */
+  peekOiOhlc(time: number): OiOhlc | null {
+    if (this.oiProvider !== null) return this.oiProvider(time);
+
+    return this.oiOhlcByTime.get(time) ?? null;
+  }
+
+  getIndicator(id: string, resolution?: string): number | null {
+    const res = resolution ?? this.mainResolution;
+
+    if (!res) return null;
+
+    const seriesByTime = this.indicatorSeriesByResolution.get(res)?.get(id);
+
+    if (res === this.mainResolution) {
+      if (!this.currentBar || !seriesByTime) return null;
+
+      return seriesByTime.get(this.currentBar.time) ?? null;
+    }
+
+    const store = this.requireTimeframeStore(res);
+
+    if (store.currentIndex < 0 || !seriesByTime) return null;
+
+    const bar = store.barList[store.currentIndex];
+
+    if (!bar) return null;
+
+    return seriesByTime.get(bar.time) ?? null;
+  }
+
+  getIndicatorHistory(id: string, count: number, resolution?: string): Array<number | null> {
+    const res = resolution ?? this.mainResolution;
+
+    if (!res || count <= 0) return [];
+
+    const seriesByTime = this.indicatorSeriesByResolution.get(res)?.get(id);
+    let timeList: number[];
+
+    if (res === this.mainResolution) {
+      if (!this.currentBar) return [];
+
+      const priorCount = count - 1;
+      const priorList = priorCount > 0 ? this.barHistory.slice(-priorCount) : [];
+
+      timeList = [...priorList.map((bar) => bar.time), this.currentBar.time];
+    } else {
+      const store = this.requireTimeframeStore(res);
+
+      if (store.currentIndex < 0) return [];
+
+      timeList = store.barList
+        .slice(Math.max(0, store.currentIndex + 1 - count), store.currentIndex + 1)
+        .map((bar) => bar.time);
+    }
+
+    return timeList.map((time) => seriesByTime?.get(time) ?? null);
   }
 
   getVolume24h(resolution?: string): number | null {

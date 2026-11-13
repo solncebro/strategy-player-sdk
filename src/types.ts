@@ -120,6 +120,22 @@ export interface BacktestColumnSpec {
   tooltipKey?: string;
 }
 
+/** One strategy parameter as shown by a host UI. */
+export interface StrategyParamSpec {
+  /** Key inside the strategy params (leaf name, e.g. "closeStopPercent"). */
+  key: string;
+  /** One short human explanation, shown as a tooltip. */
+  description?: string;
+  /** Allowed values of an enumerated parameter, in display order. */
+  values?: ParamValue[];
+}
+
+/** A named group of parameters, grouped by meaning. */
+export interface StrategyParamGroup {
+  title: string;
+  params: StrategyParamSpec[];
+}
+
 export interface BacktestTooltipRow {
   label: string;
   /** Already-formatted actual value at the trade moment (e.g. "+12.3%", "2.0B"). */
@@ -155,6 +171,28 @@ export interface OiOhlc {
  * consulted. The host owns freshness (e.g. a store rewritten wholesale on every refresh).
  */
 export type OiProvider = (barTimeMs: number) => OiOhlc | null;
+
+/** Indicator families the SDK indicator library (`@solncebro/strategy-player-sdk/indicators`) can compute. */
+export type IndicatorKind = "sma" | "avgRangePercent" | "avgOiMovePercent";
+
+/** A fixed window length, or a reference to a strategy param resolved by the host (falling back to `default`). */
+export type IndicatorPeriod = number | { param: string; default: number };
+
+/**
+ * Declaration of one host-computed indicator series. The strategy reads it back with
+ * `env.getIndicator(id)` / `env.getIndicatorHistory(id, count)`; it must not recompute it.
+ */
+export interface IndicatorSpec {
+  /** Unique id the strategy reads with getIndicator(id). */
+  id: string;
+  kind: IndicatorKind;
+  /** Fixed period or a reference to a strategy param (resolved by the host from params, falling back to `default`). */
+  period: IndicatorPeriod;
+  /** Secondary timeframe; omitted = main resolution. Must be declared in requiredTimeframes when set. */
+  resolution?: string;
+  /** avgRangePercent only: denominator side. Default "short" (= high). */
+  direction?: "short" | "long";
+}
 
 export interface AuxSeriesData {
   oiByTime: Map<number, number>;
@@ -326,6 +364,11 @@ export interface TradingEnv {
   getMaValues?(resolution: string): MaValues;
   getVolume24h?(resolution?: string): number | null;
 
+  /** Host-provided indicator value on the CURRENT bar (inclusive), or null while warming up / undefined id. */
+  getIndicator?(id: string, resolution?: string): number | null;
+  /** Last `count` indicator values oldest→newest, INCLUDING the current bar; missing = null. */
+  getIndicatorHistory?(id: string, count: number, resolution?: string): Array<number | null>;
+
   getParam<T extends ParamValue = ParamValue>(key: string, defaultValue: T): T;
   getConfig(): Record<string, unknown>;
   emitEvent(type: string, data: Record<string, unknown>): void;
@@ -367,6 +410,17 @@ export interface Strategy {
    * toggleable by the user via the panel buttons.
    */
   backtestChartIndicators?: Record<string, string[]>;
+  /**
+   * Market series the HOST computes with the SDK indicator library and serves through
+   * `env.getIndicator` / `env.getIndicatorHistory`. The strategy core must not recompute them:
+   * backtest, paper and live then read identical numbers produced by the same formulas.
+   */
+  requiredIndicators?: IndicatorSpec[];
+  /**
+   * Host UIs use it to group and explain parameters (for example in a parameter sweep editor).
+   * Purely descriptive: it never affects a run.
+   */
+  paramGroups?: StrategyParamGroup[];
   validateParams?(parsed: unknown): ParamsValidationResult;
   createTradingEnv?(innerEnv: TradingEnv, options: CreateTradingEnvOptions): TradingEnv;
   init?(env: TradingEnv): void;

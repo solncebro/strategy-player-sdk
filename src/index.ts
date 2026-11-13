@@ -15,6 +15,9 @@ export type {
   EquityPoint,
   FilledOrder,
   FundingRate,
+  IndicatorKind,
+  IndicatorPeriod,
+  IndicatorSpec,
   MaValues,
   OiOhlc,
   OiProvider,
@@ -27,6 +30,8 @@ export type {
   Position,
   PositionOptions,
   Strategy,
+  StrategyParamGroup,
+  StrategyParamSpec,
   TimeframeData,
   Trade,
   TradingEnv,
@@ -36,4 +41,4 @@ export type { StrategySpec, TypedTradingEnv } from "./define-strategy";
 export type { PaperRunnerSnapshot, StrategyRuntimeSnapshot } from "./snapshot.types";
 export { defineStrategy } from "./define-strategy";
 
-export const API_VERSION = "2.5.0";
+export const API_VERSION = "2.6.0";

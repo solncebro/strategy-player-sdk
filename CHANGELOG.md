@@ -10,6 +10,27 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ---
 
+## [2.6.0] — 2026-11-13
+
+Infrastructure-provided indicators: the host computes market series with one shared formula library and serves them to the strategy, so backtest, paper and live read identical numbers. Strictly additive.
+
+### Added
+
+- **`Strategy.requiredIndicators?: IndicatorSpec[]`** and the types `IndicatorSpec`, `IndicatorKind` (`"sma" | "avgRangePercent" | "avgOiMovePercent"`) and `IndicatorPeriod` (fixed number or `{ param, default }`). Also added to `StrategySpec` (`defineStrategy`), together with the previously missing `backtestChartIndicators`, `getStateSnapshot`, `restoreStateSnapshot` and `onExternalCommand`.
+- **`TradingEnv.getIndicator?(id, resolution?)`** and **`getIndicatorHistory?(id, count, resolution?)`**: the value on the current bar (inclusive), `null` while warming up or for an unknown id; history is oldest→newest and includes the current bar.
+- **New subpath `@solncebro/strategy-player-sdk/indicators`**: `evaluateIndicatorWindow` (the only place with the formulas), `computeIndicatorSeries` (full series for a backtest), `createRollingIndicator` (accumulator for live/paper/mock), `resolveIndicatorPeriod`, `indicatorSeriesKey`.
+- **`StrategyRuntimeContext`**: `setIndicatorSeries`, `setIndicatorValue`, `peekOiOhlc`, `getIndicator`, `getIndicatorHistory` (secondary timeframes are look-ahead protected like every other MTF read).
+- **`MockTradingEnv` / `PaperStrategyRunner`** compute main-timeframe indicators automatically (including during `catchUpBar`); secondary-timeframe specs are computed from `timeframeDataList`. Accumulators are not part of a paper snapshot: after `restoreSnapshot` values reappear after `period + 1` fresh bars.
+- **`LiveStrategyRunner`** evaluates indicators lazily with the same function (explicit `resolution` throws `Timeframe "…" is not loaded`).
+- **`Strategy.paramGroups?: StrategyParamGroup[]`** (also in `StrategySpec`) and the types `StrategyParamGroup` (`{ title, params }`) and `StrategyParamSpec` (`{ key, description?, values? }`): a purely descriptive grouping and explanation of strategy parameters for host UIs. Never affects a run. See `behavior.md` §18 "Parameter groups".
+- `behavior.md` §20 (new), §2 and §13 updated; `Versioning promise` is now §21.
+
+### Changed
+
+- `API_VERSION` bumped from `"2.5.0"` to `"2.6.0"`.
+
+---
+
 ## [2.5.0] — 2026-11-09
 
 Денежная стоимость проскальзывания убыточного стопа в историческом и бумажном исполнителях, полные
