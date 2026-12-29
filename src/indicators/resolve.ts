@@ -1,9 +1,5 @@
 import type { IndicatorSpec } from "../types";
 
-/**
- * Resolve the window length of an indicator: a fixed number, or the strategy param named by
- * `{ param, default }`. Throws a readable error unless the result is a positive integer.
- */
 export function resolveIndicatorPeriod(spec: IndicatorSpec, getParam: (key: string, def: number) => number): number {
   const period = typeof spec.period === "number" ? spec.period : getParam(spec.period.param, spec.period.default);
 
@@ -16,7 +12,6 @@ export function resolveIndicatorPeriod(spec: IndicatorSpec, getParam: (key: stri
   return period;
 }
 
-/** Stable key of one resolved indicator series: `${resolution}|${id}|${period}`. */
 export function indicatorSeriesKey(spec: IndicatorSpec, period: number, resolution: string): string {
   return `${resolution}|${spec.id}|${period}`;
 }

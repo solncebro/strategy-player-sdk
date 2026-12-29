@@ -36,6 +36,11 @@ describe("barDurationMs", () => {
     expect(barDurationMs("1D")).toBe(86_400_000);
   });
 
+  it("supports weekly and monthly resolutions", () => {
+    expect(barDurationMs("1W")).toBe(604_800_000);
+    expect(barDurationMs("1M")).toBe(2_678_400_000);
+  });
+
   it("throws for unsupported resolution", () => {
     expect(() => barDurationMs("5")).toThrow("Unsupported resolution");
   });
@@ -58,38 +63,30 @@ describe("StrategyRuntimeContext — MTF lookups", () => {
 
     const ctx = new StrategyRuntimeContext(10000, { timeframeDataList });
 
-    // tick 1: main bar at t=0 (start of day 0) — no daily bar closed yet
     ctx.processBar(makeBar(0, 50));
     expect(ctx.getHistory(10, "1D")).toEqual([]);
 
-    // tick 2: main bar at t=HOUR_MS — still no daily bar closed
     ctx.processBar(makeBar(HOUR_MS, 51));
     expect(ctx.getHistory(10, "1D")).toEqual([]);
 
-    // tick 3: main bar at t=DAY_MS (start of day 1) — daily bar #0 (t=0..DAY_MS) closed
     ctx.processBar(makeBar(DAY_MS, 52));
     const afterDay1 = ctx.getHistory(10, "1D");
     expect(afterDay1).toHaveLength(1);
     expect(afterDay1[0].time).toBe(0);
     expect(afterDay1[0].close).toBe(100);
 
-    // tick 4: main bar at t=2*DAY_MS — daily bars #0 and #1 closed
     ctx.processBar(makeBar(2 * DAY_MS, 53));
     const afterDay2 = ctx.getHistory(10, "1D");
     expect(afterDay2).toHaveLength(2);
     expect(afterDay2.map((b) => b.close)).toEqual([100, 101]);
-
-    // tick at t=DAY_MS - 1 (last ms before day 0 closes) — should NOT see day 0
-    // (we already passed t=DAY_MS in tick 3, so this would be out-of-order; skip)
   });
 
   it("getHistory with resolution returns last N closed bars including the most recent", () => {
-    const dailyBarList = makeDailyBars(10, 100); // closes 100..109
+    const dailyBarList = makeDailyBars(10, 100);
     const ctx = new StrategyRuntimeContext(10000, {
       timeframeDataList: [{ resolution: "1D", barList: dailyBarList }],
     });
 
-    // advance to t=5*DAY_MS → daily bars #0..#4 (closes 100..104) should be visible
     for (let i = 0; i <= 5; i++) {
       ctx.processBar(makeBar(i * DAY_MS, 50 + i));
     }
@@ -117,15 +114,15 @@ describe("StrategyRuntimeContext — MTF lookups", () => {
     });
 
     ctx.processBar(makeBar(0, 50));
-    expect(ctx.getOiClose("1D")).toBeNull(); // no daily bar closed yet
+    expect(ctx.getOiClose("1D")).toBeNull();
 
-    ctx.processBar(makeBar(DAY_MS, 51)); // daily #0 closed
+    ctx.processBar(makeBar(DAY_MS, 51));
     expect(ctx.getOiClose("1D")).toBe(10_000);
 
-    ctx.processBar(makeBar(2 * DAY_MS, 52)); // daily #1 closed
+    ctx.processBar(makeBar(2 * DAY_MS, 52));
     expect(ctx.getOiClose("1D")).toBe(11_000);
 
-    ctx.processBar(makeBar(3 * DAY_MS, 53)); // daily #2 closed
+    ctx.processBar(makeBar(3 * DAY_MS, 53));
     expect(ctx.getOiClose("1D")).toBe(12_000);
   });
 
@@ -134,7 +131,7 @@ describe("StrategyRuntimeContext — MTF lookups", () => {
     const dailyAux: AuxSeriesData = {
       oiByTime: new Map([
         [0, 10_000],
-        [2 * DAY_MS, 12_000], // gap at DAY_MS
+        [2 * DAY_MS, 12_000],
       ]),
       liqLongByTime: new Map(),
       liqShortByTime: new Map(),
@@ -153,14 +150,12 @@ describe("StrategyRuntimeContext — MTF lookups", () => {
   });
 
   it("getMaValues computes SMA from closed bars on secondary TF, zero before warm-up", () => {
-    // 30 daily bars all closing at 100 → SMA25 = 100 after 25 closed bars, 0 before
     const dailyBarList = makeDailyBars(30, 0).map((b) => ({ ...b, close: 100 }));
 
     const ctx = new StrategyRuntimeContext(10000, {
       timeframeDataList: [{ resolution: "1D", barList: dailyBarList }],
     });
 
-    // tick at t=0 — 0 daily bars closed
     ctx.processBar(makeBar(0, 50));
     expect(ctx.getMaValues("1D")).toEqual({
       ma25: 0,
@@ -171,15 +166,13 @@ describe("StrategyRuntimeContext — MTF lookups", () => {
       ma1000: null,
     });
 
-    // advance 24 days → 24 daily bars closed → SMA25 still 0 (need 25)
     for (let i = 1; i <= 24; i++) ctx.processBar(makeBar(i * DAY_MS, 50));
     expect(ctx.getMaValues("1D").ma25).toBe(0);
 
-    // advance 1 more day → 25 daily bars closed → SMA25 = 100
     ctx.processBar(makeBar(25 * DAY_MS, 50));
     const ma = ctx.getMaValues("1D");
     expect(ma.ma25).toBe(100);
-    expect(ma.ma50).toBe(0); // need 50, only have 25 closed
+    expect(ma.ma50).toBe(0);
     expect(ma.ma100).toBe(0);
     expect(ma.ma200).toBe(0);
   });
@@ -194,11 +187,10 @@ describe("StrategyRuntimeContext — MTF lookups", () => {
 
     const first = ctx.getMaValues("1D");
     const second = ctx.getMaValues("1D");
-    expect(second).toBe(first); // same object reference → cached
+    expect(second).toBe(first);
   });
 
   it("does not affect main-TF semantics when secondary TF declared", () => {
-    // main-TF getHistory should still exclude current bar
     const dailyBarList = makeDailyBars(2, 100);
     const ctx = new StrategyRuntimeContext(10000, {
       timeframeDataList: [{ resolution: "1D", barList: dailyBarList }],
@@ -226,12 +218,10 @@ describe("StrategyRuntimeContext — MTF lookups", () => {
       ],
     });
 
-    // tick at t=8h: 4h bars #0 (t=0..4h) and #1 (t=4h..8h) closed; no daily closed
     ctx.processBar(makeBar(8 * HOUR_MS, 50));
     expect(ctx.getHistory(10, "240").map((b) => b.close)).toEqual([200, 201]);
     expect(ctx.getHistory(10, "1D")).toEqual([]);
 
-    // tick at t=DAY_MS: daily #0 closed; 4h bars #0..#5 closed
     ctx.processBar(makeBar(DAY_MS, 51));
     expect(ctx.getHistory(10, "1D").map((b) => b.close)).toEqual([100]);
     expect(ctx.getHistory(10, "240").map((b) => b.close)).toEqual([200, 201, 202, 203, 204, 205]);
@@ -250,5 +240,33 @@ describe("StrategyRuntimeContext — MTF lookups", () => {
 
     ctx.processBar(makeBar(3 * DAY_MS, 50));
     expect(ctx.getHistory(10, "1D").map((b) => b.close)).toEqual([100, 101, 102]);
+  });
+});
+
+describe("StrategyRuntimeContext — Bar.closeTime on a secondary timeframe", () => {
+  it("shows a bar earlier when its closeTime is shorter than the nominal duration", () => {
+    const shortBar: Bar = { ...makeBar(0, 100), closeTime: 12 * HOUR_MS };
+    const ctx = new StrategyRuntimeContext(10000, {
+      timeframeDataList: [{ resolution: "1D", barList: [shortBar] }],
+    });
+
+    ctx.processBar(makeBar(11 * HOUR_MS, 50));
+    expect(ctx.getHistory(10, "1D")).toEqual([]);
+
+    ctx.processBar(makeBar(12 * HOUR_MS, 51));
+    expect(ctx.getHistory(10, "1D")).toHaveLength(1);
+  });
+
+  it("shows a bar later when its closeTime is longer than the nominal duration", () => {
+    const longBar: Bar = { ...makeBar(0, 100), closeTime: DAY_MS + 6 * HOUR_MS };
+    const ctx = new StrategyRuntimeContext(10000, {
+      timeframeDataList: [{ resolution: "1D", barList: [longBar] }],
+    });
+
+    ctx.processBar(makeBar(DAY_MS, 50));
+    expect(ctx.getHistory(10, "1D")).toEqual([]);
+
+    ctx.processBar(makeBar(DAY_MS + 6 * HOUR_MS, 51));
+    expect(ctx.getHistory(10, "1D")).toHaveLength(1);
   });
 });

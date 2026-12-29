@@ -10,11 +10,13 @@ export type {
   BacktestTooltip,
   BacktestTooltipRow,
   Bar,
+  BarSession,
   CommissionConfig,
   CreateTradingEnvOptions,
   EquityPoint,
   FilledOrder,
   FundingRate,
+  GapFillMode,
   IndicatorKind,
   IndicatorPeriod,
   IndicatorSpec,
@@ -34,6 +36,7 @@ export type {
   StrategyParamSpec,
   TimeframeData,
   Trade,
+  TradingDay,
   TradingEnv,
 } from "./types";
 
@@ -41,4 +44,4 @@ export type { StrategySpec, TypedTradingEnv } from "./define-strategy";
 export type { PaperRunnerSnapshot, StrategyRuntimeSnapshot } from "./snapshot.types";
 export { defineStrategy } from "./define-strategy";
 
-export const API_VERSION = "2.6.0";
+export const API_VERSION = "2.7.0";

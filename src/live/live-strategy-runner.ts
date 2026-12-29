@@ -32,11 +32,8 @@ import { MARKET_CLOSE_FILLED_EVENT, MARKET_ENTRY_FILLED_EVENT, isDeferredEntryPl
 
 const ZERO_MA: MaValues = { ma25: 0, ma50: 0, ma100: 0, ma200: 0 };
 const DEFAULT_HISTORY_LIMIT = 1000;
-/** A reduced entry landing spawns a shortfall order placed in the SAME sync; this bounds the passes
- *  so an exchange that keeps reducing cannot loop forever (leftovers retry on the next sync). */
 const MAX_ENTRY_PLACEMENT_PASS_COUNT = 3;
 
-/** One closed bar plus everything the host knows about it at that moment. */
 interface AdvanceBarArgs {
   bar: Bar;
   maValues?: MaValues;
@@ -44,25 +41,6 @@ interface AdvanceBarArgs {
   volume24hUsd?: number;
 }
 
-/**
- * Drives ONE strategy instance (= one symbol+direction) against a live exchange through a
- * LiveExecutionPort. The strategy sees the exact same TradingEnv contract as in the backtest player;
- * the runner translates its synchronous calls into a desired order/position state and syncs that
- * state to the exchange after every bar / fill handler ("desired-state sync").
- *
- * Aggregation: the strategy holds N small positions (one per limit fill, mirroring the backtest
- * runtime), while the exchange holds ONE netted position. Protective orders (stop-loss /
- * take-profit) therefore sync as ONE logical order covering the total size — physically a SET of
- * exchange orders when the size exceeds the per-order cap (the port owns the splitting; the runner
- * tracks the piece id list). The strategy is expected to keep one uniform protective price across
- * its positions (the last set price wins, same for the optional exit-reason code).
- *
- * Take-profit fills mirror the backtest runtime semantics: they do NOT produce onOrderFill — the
- * strategy reconciles its position list via getPosition/getPositionList on the next bar.
- *
- * Catch-up mode replays history through the strategy WITHOUT touching the exchange; completing it
- * syncs only the final desired state (used for manual late entries and restart recovery).
- */
 export class LiveStrategyRunner implements TradingEnv {
   private readonly strategy: Strategy;
   private readonly port: LiveExecutionPort;
@@ -79,7 +57,6 @@ export class LiveStrategyRunner implements TradingEnv {
   private currentBarIndex = -1;
   private oiHistory: Array<OiOhlc | null> = [];
   private currentOiBar: OiOhlc | null = null;
-  /** 24h quote volume of the current bar, supplied per bar by the host (the exchange feed knows it). */
   private currentVolume24hUsd: number | null = null;
   private desiredMarketEntry: { side: "buy" | "sell"; amountUsd: number } | null = null;
 
@@ -115,8 +92,6 @@ export class LiveStrategyRunner implements TradingEnv {
     this.oiProvider = options.oiProvider ?? null;
   }
 
-  // ---------------------------------------------------------------------- runner API
-
   raiseHistoryLimit(historyLimit: number): void {
     if (!Number.isSafeInteger(historyLimit) || historyLimit <= 0) throw new Error("History limit must be a positive integer");
     this.historyLimit = Math.max(this.historyLimit, historyLimit);
@@ -125,28 +100,17 @@ export class LiveStrategyRunner implements TradingEnv {
   async feedClosedBar(bar: Bar, maValues?: MaValues, oiBar?: OiOhlc, volume24hUsd?: number): Promise<void> {
     this.ensureInitialized();
 
-    // A bar already incorporated (time <= the last one) is skipped — no strategy run, no sync — so a
-    // host that replays missed/already-seen klines after a snapshot restore does not double-process.
     if (!this.advanceBar({ bar, maValues, oiBar, volume24hUsd })) return;
 
     this.strategy.onBar(bar, maValues ?? ZERO_MA, this);
     await this.sync();
   }
 
-  // Replay a historical closed bar to build price/open-interest history WITHOUT running the strategy
-  // and WITHOUT touching the exchange — live warmup, so a fresh start does not act on signals that
-  // closed before going live. Idempotent by bar time (see advanceBar): replaying a bar already in the
-  // restored history is a no-op, so restore + catch-up compose without doubling history.
   catchUpBar(bar: Bar, maValues?: MaValues, oiBar?: OiOhlc, volume24hUsd?: number): void {
     this.ensureInitialized();
     this.advanceBar({ bar, maValues, oiBar, volume24hUsd });
   }
 
-  // Advance the rolling market context by one closed bar: push the previous bar/OI into history
-  // (trimmed to historyLimit), then set the new current bar/MA/OI and update running-best. Returns
-  // false (and does nothing) when the bar is at or before the last incorporated bar — the idempotency
-  // guard that lets snapshot-restore and catch-up compose without doubling history or drifting the
-  // bar index. Shared by feedClosedBar and catchUpBar so the two paths cannot diverge.
   private advanceBar(args: AdvanceBarArgs): boolean {
     const { bar, maValues, oiBar, volume24hUsd } = args;
 
@@ -176,9 +140,6 @@ export class LiveStrategyRunner implements TradingEnv {
     return true;
   }
 
-  // Forwards an external user command (e.g. a Telegram reply) to the strategy. The strategy is
-  // expected to only mark snapshot-visible state and act on it in the next onBar; the sync afterwards
-  // covers strategies that mutate the desired order state immediately.
   async sendCommand(command: Record<string, unknown>): Promise<void> {
     this.ensureInitialized();
 
@@ -241,15 +202,9 @@ export class LiveStrategyRunner implements TradingEnv {
   }
 
   private async bookEntryFill(order: LiveEntryOrderState, args: BookEntryFillArgs): Promise<void> {
-    // In live a limit fills mid-forming-bar, but this.currentBar is the previous CLOSED bar. The engine
-    // supplies the real forming fill bar in args.fillBar so the fill is attributed to the bar it
-    // physically happened on (entryTime / fillTime + the fillBar* the strategy snapshots). Without it
-    // (backtest/paper, where fills are intra-bar) fall back to currentBar.
     const fillTime = args.fillBar?.openTimestamp ?? this.currentBar?.time ?? 0;
 
     const filledAmountUsd = args.filledAmountUsd ?? order.amountUsd;
-    // The exchange's real average fill price wins over the limit target — a resting limit can fill
-    // better than its price, and the book must mirror the exchange (see EntryOrderFilledArgs).
     const fillPrice = args.avgFillPrice ?? order.price;
 
     const position: LivePositionState = {
@@ -285,9 +240,6 @@ export class LiveStrategyRunner implements TradingEnv {
     await this.sync();
   }
 
-  /** The host must call this only when the protective exit is COMPLETE — every stop piece is
-   *  terminal and the exchange position is confirmed flat. The whole book clears; the price is the
-   *  volume-weighted average across the pieces. */
   async handleStopLossFilled(args: ProtectiveOrderFilledArgs): Promise<void> {
     this.ensureInitialized();
 
@@ -300,8 +252,6 @@ export class LiveStrategyRunner implements TradingEnv {
     this.desiredTakeProfitReason = null;
     this.stopLossExchangeOrderIdList = [];
     this.lastSyncedStopLoss = null;
-    // The trade is over — the ladder tail must not survive it (leftover rungs would re-open a
-    // position out of nowhere). Cancelled in the same sync below, not on the next bar.
     this.cancelAllOrders();
 
     for (const position of closedList) {
@@ -326,16 +276,10 @@ export class LiveStrategyRunner implements TradingEnv {
     await this.sync();
   }
 
-  // An entry order disappeared on the exchange WITHOUT filling (cancelled externally / expired).
-  // Removed from the local book so the desired-state sync does not re-place it; no strategy callback —
-  // the strategy's own later cancel of the local id becomes a harmless no-op.
   handleEntryOrderCanceled(args: EntryOrderFilledArgs): void {
     this.entryOrderList = this.entryOrderList.filter((entry) => entry.exchangeOrderId !== args.exchangeOrderId);
   }
 
-  // Mirror of the backtest runtime: a take-profit close does NOT call onOrderFill — the strategy
-  // reconciles its position list on the next bar. The host must call this only when the protective
-  // exit is COMPLETE — every take-profit piece is terminal and the exchange position is confirmed flat.
   async handleTakeProfitFilled(_args: ProtectiveOrderFilledArgs): Promise<void> {
     this.ensureInitialized();
     this.positionList = [];
@@ -349,9 +293,6 @@ export class LiveStrategyRunner implements TradingEnv {
     await this.sync();
   }
 
-  // The position disappeared outside the runner (manual close, liquidation). Clears the books and
-  // syncs, which cancels any protective orders left on the exchange. The strategy notices the empty
-  // position list on the next bar.
   async handleExternalPositionClose(): Promise<void> {
     this.ensureInitialized();
     this.positionList = [];
@@ -383,7 +324,6 @@ export class LiveStrategyRunner implements TradingEnv {
       barHistory: this.barHistory.map((entry) => ({ ...entry })),
       currentBar: this.currentBar ? { ...this.currentBar } : null,
       currentMaValues: this.currentMaValues ? { ...this.currentMaValues } : null,
-      // With an oiProvider the runner owns no OI series — omit both so a restore never seeds one.
       ...(this.oiProvider === null
         ? {
             oiHistory: this.oiHistory.map((entry) => (entry ? { ...entry } : null)),
@@ -403,7 +343,6 @@ export class LiveStrategyRunner implements TradingEnv {
     this.desiredStopLossReason = snapshot.desiredStopLossReason ?? null;
     this.desiredTakeProfitReason = snapshot.desiredTakeProfitReason ?? null;
 
-    // Pre-2.0 snapshots carried a single protective order id — restored as a one-element list.
     this.stopLossExchangeOrderIdList = snapshot.stopLossExchangeOrderIdList
       ?? (snapshot.stopLossExchangeOrderId ? [snapshot.stopLossExchangeOrderId] : []);
     this.takeProfitExchangeOrderIdList = snapshot.takeProfitExchangeOrderIdList
@@ -414,8 +353,6 @@ export class LiveStrategyRunner implements TradingEnv {
     this.nextLocalOrderNumber = snapshot.nextLocalOrderNumber;
     this.nextLocalPositionNumber = snapshot.nextLocalPositionNumber;
 
-    // Bar context is optional for backward-compat: a snapshot from an older SDK omits these fields,
-    // and we then leave the rolling context empty (the host warms it up via catchUpBar, as before).
     if (snapshot.barHistory !== undefined) {
       this.barHistory = snapshot.barHistory.map((entry) => ({ ...entry }));
     }
@@ -465,35 +402,21 @@ export class LiveStrategyRunner implements TradingEnv {
     return this.desiredTakeProfitReason;
   }
 
-  /** Drop the synced markers so the next sync re-places both protective order sets at the current
-   *  desired values — the host's escape hatch when it detects the exchange lost part of the set. */
   invalidateProtectiveSync(): void {
     this.lastSyncedStopLoss = null;
     this.lastSyncedTakeProfit = null;
   }
 
-  /** Invalidate AND re-sync the protective sets right away. The host's coverage watchdog uses this
-   *  so a detected deficit heals on the watchdog cadence (seconds) instead of waiting for the next
-   *  bar to trigger a sync — an unprotected remainder must live as briefly as possible. */
   async resyncProtectiveOrders(): Promise<void> {
     this.ensureInitialized();
     this.invalidateProtectiveSync();
     await this.sync();
   }
 
-  /** While held, protective REPLACE placements are frozen (a protective exit is being finalized —
-   *  re-placing mid-exit would fight the fills). Cancels still run: finalizing a stop must still be
-   *  able to cancel the orphaned take-profit set, and vice versa. */
   setProtectiveSyncHold(isHeld: boolean): void {
     this.isProtectiveSyncHeld = isHeld;
   }
 
-  // ---------------------------------------------------------------------- TradingEnv
-
-  // Market entries require the port to implement openPositionMarket; the desired entry is recorded
-  // here and executed in sync(). If the port does not implement openPositionMarket we throw
-  // immediately (via requireMarketEntrySupport) so the host learns about the misconfiguration
-  // instead of silently dropping the entry. Strategies that use placeLimitOrder never touch this path.
   openLong(sizeUsd: number, _options?: PositionOptions): void {
     this.requireMarketEntrySupport();
     this.desiredMarketEntry = { side: "buy", amountUsd: sizeUsd };
@@ -516,11 +439,6 @@ export class LiveStrategyRunner implements TradingEnv {
     if (position) this.closePosition(position.localPositionId);
   }
 
-  // One logical strategy order books as ONE entry per cap piece (the port owns the split): every
-  // piece then fills, expires and cancels through the ordinary book lifecycle, and a notional over
-  // the exchange's per-order cap can never be silently reduced. Returns the FIRST piece's local id;
-  // strategies that store it for a targeted cancel/modify only reach the first piece — rubber's
-  // strategy cancels by iterating getPendingOrderList, which reaches them all.
   placeLimitOrder(side: "buy" | "sell", price: number, amountUsd: number): string {
     const pieceNotionalList = this.port.splitEntryNotionalUsd?.({ price, amountUsd }) ?? [amountUsd];
     const bookNotionalList = pieceNotionalList.length > 0 ? pieceNotionalList : [amountUsd];
@@ -549,16 +467,12 @@ export class LiveStrategyRunner implements TradingEnv {
 
     if (!order) return false;
 
-    // Never placed on the exchange yet — nothing to confirm, drop it locally right away.
     if (order.exchangeOrderId === null) {
       this.entryOrderList = this.entryOrderList.filter((entry) => entry.localOrderId !== orderId);
 
       return true;
     }
 
-    // Placed: only MARK it. The order leaves the book when the exchange confirms the cancel in
-    // sync() — a cancel lost to a transient failure keeps the order tracked (its fill still routes,
-    // the reconciliation poll still sees it) and sync retries the cancel every cycle.
     order.isCancelRequested = true;
 
     return true;
@@ -702,8 +616,6 @@ export class LiveStrategyRunner implements TradingEnv {
     return this.getOiOhlc()?.close ?? null;
   }
 
-  /** 24h quote volume of the current bar, as handed in by the host (see feedClosedBar). Null when the
-   *  host does not supply it — a strategy that gates on liquidity must then decide what that means. */
   getVolume24h(_resolution?: string): number | null {
     return this.currentVolume24hUsd;
   }
@@ -714,8 +626,6 @@ export class LiveStrategyRunner implements TradingEnv {
     return this.currentOiBar;
   }
 
-  // With a provider the series resolves by the price bars' times at call time — index-aligned with
-  // the legacy frozen series (barHistory never contains the current bar), but late OI becomes visible.
   getOiOhlcHistory(count: number, _resolution?: string): Array<OiOhlc | null> {
     if (this.oiProvider !== null) return this.barHistory.slice(-count).map((bar) => this.oiProvider!(bar.time));
 
@@ -750,11 +660,6 @@ export class LiveStrategyRunner implements TradingEnv {
     return [];
   }
 
-  /**
-   * Host-computed indicator on the current bar, evaluated lazily from the runner's own bar/open-interest
-   * history by the same function the backtest uses (no caching). The live runner carries one unnamed
-   * timeframe, so an explicit `resolution` is never served.
-   */
   getIndicator(id: string, resolution?: string): number | null {
     return this.getIndicatorHistory(id, 1, resolution)[0] ?? null;
   }
@@ -787,8 +692,6 @@ export class LiveStrategyRunner implements TradingEnv {
     return valueList;
   }
 
-  // Open-interest candles index-aligned with `barList` (the provider resolves by bar time; the legacy
-  // series is right-aligned and padded with null on the left when shorter).
   private buildAlignedOiList(barList: Bar[]): Array<OiOhlc | null> {
     if (this.oiProvider !== null) return barList.map((bar) => this.oiProvider!(bar.time));
 
@@ -818,8 +721,6 @@ export class LiveStrategyRunner implements TradingEnv {
 
     this.onEvent?.(event);
   }
-
-  // ---------------------------------------------------------------------- internals
 
   private ensureInitialized(): void {
     if (this.isInitialized) return;
@@ -866,12 +767,6 @@ export class LiveStrategyRunner implements TradingEnv {
     return this.positionList.reduce((sum, position) => sum + position.amountUsd, 0);
   }
 
-  // Serialisation lock: a sync requested while one is already running (an exchange fill event lands
-  // mid-placement) must NEVER run concurrently — two passes would both see not-yet-placed orders and
-  // place them twice (the SOXLUSDT doubled-ladder incident). The re-entrant request only marks a
-  // rerun; the lock owner repeats the pass until no rerun is pending, so mid-sync state changes are
-  // still materialised. A flag (not a promise chain) so a re-entrant caller returns immediately and
-  // cannot deadlock the pass it interrupted.
   private async sync(): Promise<void> {
     if (this.isSyncRunning) {
       this.isSyncRerunRequested = true;
@@ -891,13 +786,9 @@ export class LiveStrategyRunner implements TradingEnv {
     }
   }
 
-  // Desired-state sync: cancels first, then entry placements, then market closes, then protective
-  // orders — so the exchange never briefly holds both an outdated ladder and the new one.
   private async executeSync(): Promise<void> {
     if (this.isCatchUpActive) return;
 
-    // Requested cancels: the order leaves the book ONLY when the port confirms the exchange
-    // accepted the cancellation. A failed cancel keeps the order tracked and retries next sync.
     for (const order of this.entryOrderList.filter((entry) => entry.isCancelRequested && entry.exchangeOrderId !== null)) {
       const isCancelled = await this.port.cancelEntryOrder({ localOrderId: order.localOrderId, exchangeOrderId: order.exchangeOrderId as string });
 
@@ -906,8 +797,6 @@ export class LiveStrategyRunner implements TradingEnv {
       }
     }
 
-    // Modify-price replacements still use the fire-and-forget queue (the order stays in the book
-    // with exchangeOrderId reset, so it is re-placed below either way).
     const cancelList = [...this.cancelRequestList];
 
     this.cancelRequestList = [];
@@ -916,13 +805,6 @@ export class LiveStrategyRunner implements TradingEnv {
       await this.port.cancelEntryOrder(cancelArgs);
     }
 
-    // Multi-pass placement: a reduced landing shrinks the booked order to what the exchange really
-    // accepted and pushes the shortfall as a fresh order, placed by the NEXT pass of this same sync
-    // — the intended notional reaches the exchange immediately, never waiting for another bar.
-    // A deferred order ("not yet", see PlaceEntryOrderDeferredResult) stays unplaced on purpose, so
-    // "unplaced orders remain" no longer means "more work this sync": a pass that neither placed nor
-    // rejected anything ends the loop, otherwise every sync would ask the port three times for the
-    // same answer. A rejection IS progress — the next order gets its turn in the same sync.
     for (let placementPass = 0; placementPass < MAX_ENTRY_PLACEMENT_PASS_COUNT; placementPass++) {
       const unplacedList = this.entryOrderList.filter((entry) => entry.exchangeOrderId === null);
 
@@ -1027,8 +909,6 @@ export class LiveStrategyRunner implements TradingEnv {
 
   private async executeMarketEntry(entry: { side: "buy" | "sell"; amountUsd: number }): Promise<void> {
     if (!this.port.openPositionMarket) {
-      // Unreachable in normal flow: openLong/openShort already guard via requireMarketEntrySupport.
-      // Kept as a defensive guard and for type-narrowing the optional port method.
       throw new Error("LiveExecutionPort.openPositionMarket is not implemented");
     }
 
@@ -1075,10 +955,6 @@ export class LiveStrategyRunner implements TradingEnv {
     });
   }
 
-  // Each protective side syncs its SET of exchange orders (several pieces when the quantity exceeds
-  // the per-order cap — the port owns the splitting). Cancel branches always run; replace branches
-  // are frozen while the host holds the sync (a protective exit is being finalized). An incomplete
-  // replace keeps lastSynced null, so the next sync cancels the stored partial set and re-places.
   private async syncProtectiveOrders(): Promise<void> {
     const hasPositions = this.positionList.length > 0;
     const desiredStopLoss = hasPositions && this.desiredStopLossPrice !== null

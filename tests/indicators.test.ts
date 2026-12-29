@@ -8,7 +8,6 @@ import {
 } from "../src/indicators";
 import type { Bar, IndicatorSpec, OiOhlc } from "../src";
 
-// Deterministic PRNG (mulberry32) so the random series are reproducible.
 function createRandom(seed: number): () => number {
   let state = seed;
 
@@ -60,9 +59,6 @@ function makeRandomOiMap(barList: Bar[], seed: number, gapShare: number): Map<nu
   return oiByTime;
 }
 
-// ---- Reference copies. Verbatim from /Users/sol/dev/solncebro/rubber/src/core/oiDivergence.ts
-// (calculatePriceRangePercent :140-146, averageRangePercent :150-169, averageMovePercent :172-186,
-// trendAverageFromBars :401-409). Only type annotations were adapted.
 type SignalDirection = "short" | "long";
 
 function calculatePriceRangePercent(high: number, low: number, direction: SignalDirection = "short"): number | null {
@@ -119,7 +115,6 @@ function trendAverageFromBars(barList: ReadonlyArray<Bar>, index: number, period
 
   return sum / period;
 }
-// ---- End of reference copies.
 
 const PERIOD = 20;
 const SPEC_LIST: IndicatorSpec[] = [

@@ -87,8 +87,6 @@ describe("open-interest OHLC contract", () => {
   });
 });
 
-// Same story as open interest, for the 24h turnover: the paper runner learns it per closed bar (the
-// backtest player instead loads a whole series upfront), and a liquidity-gating strategy must read it.
 describe("PaperStrategyRunner 24h volume", () => {
   function makeVolumeReadingRunner(seenList: Array<number | null>): PaperStrategyRunner {
     const strategy = defineStrategy({
@@ -132,8 +130,6 @@ describe("PaperStrategyRunner 24h volume", () => {
   });
 });
 
-// kliner-funding (and any strategy ported from the player) asks BY resolution: getVolume24h("30").
-// A live host that names its timeframe must serve that call exactly like the player does.
 describe("PaperStrategyRunner 24h volume by resolution", () => {
   it("serves getVolume24h(resolution) when the host names the timeframe", () => {
     const seenList: Array<number | null> = [];

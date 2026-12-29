@@ -30,8 +30,6 @@ interface ShortStrategyArgs {
   stop: number;
 }
 
-// A short limit at 105 that arms a labeled take/stop on fill. The `reason` args are
-// the machine codes the player later maps to a human label ("Take Profit (MA200)", ...).
 function shortStrategy(opts: ShortStrategyArgs) {
   return defineStrategy({
     name: "labeled-exit",
@@ -50,7 +48,6 @@ function shortStrategy(opts: ShortStrategyArgs) {
 
 describe("exit-reason labels", () => {
   it("records the take-profit reason code as Trade.exitReason", () => {
-    // Fill the sell limit at 105 (bar high 106), then dip to touch the take at 95.
     const mock = new MockTradingEnv(shortStrategy({ take: 95, stop: 200, takeReason: "take_profit_ma200" }));
     mock.feedBar(makeBar({ close: 100, time: 1000 }), ZERO_MA);
     mock.feedBar(makeBar({ close: 104, time: 2000, high: 106, low: 103 }), ZERO_MA);
@@ -64,7 +61,6 @@ describe("exit-reason labels", () => {
   });
 
   it("records the stop-loss reason code (with embedded number) as Trade.exitReason", () => {
-    // Fill at 105, then spike to 120 which sweeps the stop at 115.
     const mock = new MockTradingEnv(shortStrategy({ take: 1, stop: 115, stopReason: "stop_loss_emergency|15" }));
     mock.feedBar(makeBar({ close: 100, time: 1000 }), ZERO_MA);
     mock.feedBar(makeBar({ close: 104, time: 2000, high: 106, low: 103 }), ZERO_MA);

@@ -65,8 +65,6 @@ class FakeExecutionPort implements LiveExecutionPort {
   }
 }
 
-// A port that additionally implements the optional openPositionMarket hook, so live market entries
-// (openLong/openShort) are supported.
 class MarketCapablePort extends FakeExecutionPort {
   marketEntryArgsList: OpenPositionMarketArgs[] = [];
 
@@ -131,14 +129,12 @@ describe("LiveStrategyRunner", () => {
 
     await runner.feedClosedBar(makeBar(1000));
 
-    // currentBar is the CLOSED bar at 1000, but the limit physically fills during the forming bar at 2000.
     await runner.handleEntryOrderFilled({ exchangeOrderId: "ex_1", fillBar: { openTimestamp: 2000, high: 150, low: 90 } });
 
     expect(capturedFillList).toHaveLength(1);
     expect(capturedFillList[0]).toMatchObject({ fillTime: 2000, fillBarOpenTimestamp: 2000, fillBarHigh: 150, fillBarLow: 90 });
     expect(runner.getPositionStateList()[0].entryTime).toBe(2000);
 
-    // No fillBar → falls back to the runner's currentBar (1000) and leaves the fillBar* fields unset.
     await runner.handleEntryOrderFilled({ exchangeOrderId: "ex_2" });
 
     expect(capturedFillList).toHaveLength(2);
@@ -164,7 +160,6 @@ describe("LiveStrategyRunner", () => {
 
     await runner.feedClosedBar(makeBar(1000));
 
-    // Partial fill crystallized by the engine: only 800 USD of the 1000 USD order actually filled.
     await runner.handleEntryOrderFilled({ exchangeOrderId: "ex_1", filledAmountUsd: 800 });
 
     const partial = runner.getPositionStateList()[0];
@@ -172,7 +167,6 @@ describe("LiveStrategyRunner", () => {
     expect(partial.contracts).toBe(800 / 100);
     expect(capturedFillList[0].amountUsd).toBe(800);
 
-    // No filledAmountUsd → full order amount (backtest/paper + full live fills).
     await runner.handleEntryOrderFilled({ exchangeOrderId: "ex_2" });
 
     const full = runner.getPositionStateList()[1];
@@ -199,9 +193,6 @@ describe("LiveStrategyRunner", () => {
 
     await runner.feedClosedBar(makeBar(1000));
 
-    // The market ran past the level: the resting 103 limit filled at an average of 103.5. The book
-    // must carry the exchange's real entry — the target drifts every entry-anchored level (stops,
-    // takes, journal averages; the ESPORTSUSDT 19.07 case).
     await runner.handleEntryOrderFilled({ exchangeOrderId: "ex_1", avgFillPrice: 103.5 });
 
     const booked = runner.getPositionStateList()[0];
@@ -209,7 +200,6 @@ describe("LiveStrategyRunner", () => {
     expect(booked.contracts).toBeCloseTo(100 / 103.5, 9);
     expect(capturedFillList[0].price).toBe(103.5);
 
-    // No average supplied (backtest/paper semantics) → the limit price stands.
     await runner.handleEntryOrderFilled({ exchangeOrderId: "ex_2" });
 
     expect(runner.getPositionStateList()[1].entryPrice).toBe(106);
@@ -382,7 +372,6 @@ describe("LiveStrategyRunner", () => {
   });
 
   it("keeps a placed order in the book when the exchange REJECTS the cancel, and retries next sync", async () => {
-    // The port refuses the first cancel attempt (network failure / exchange error), accepts the second.
     class FlakyCancelPort extends FakeExecutionPort {
       private cancelAttemptCount = 0;
 
@@ -409,13 +398,12 @@ describe("LiveStrategyRunner", () => {
     const runner = new LiveStrategyRunner(strategy, { port });
 
     await runner.feedClosedBar(makeBar(1000));
-    await runner.feedClosedBar(makeBar(2000)); // cancel attempt 1 — rejected
+    await runner.feedClosedBar(makeBar(2000));
 
-    // The order MUST stay tracked: its fill would otherwise open an unmanaged exchange position.
     expect(runner.getPendingOrderList()).toHaveLength(1);
     expect(runner.getEntryOrderStateList()[0].isCancelRequested).toBe(true);
 
-    await runner.feedClosedBar(makeBar(3000)); // cancel attempt 2 — accepted
+    await runner.feedClosedBar(makeBar(3000));
 
     expect(port.callsOf("cancelEntryOrder")).toHaveLength(2);
     expect(runner.getPendingOrderList()).toHaveLength(0);
@@ -450,9 +438,8 @@ describe("LiveStrategyRunner", () => {
     const runner = new LiveStrategyRunner(strategy, { port });
 
     await runner.feedClosedBar(makeBar(1000));
-    await runner.feedClosedBar(makeBar(2000)); // cancel requested, exchange refuses it
+    await runner.feedClosedBar(makeBar(2000));
 
-    // The exchange filled the order before any later cancel succeeded — the fill must still route.
     await runner.handleEntryOrderFilled({ exchangeOrderId: "ex_1" });
 
     expect(fillList).toHaveLength(1);
@@ -709,7 +696,6 @@ describe("LiveStrategyRunner", () => {
 
     const indexAfterRestore = restored.getBarIndex();
 
-    // The host replays already-seen klines (time <= current) after restore — they must be skipped.
     restored.catchUpBar(makeBar(2000, 101));
     restored.catchUpBar(makeBar(3000, 102));
 
@@ -717,7 +703,6 @@ describe("LiveStrategyRunner", () => {
     expect(restored.getBarIndex()).toBe(indexAfterRestore);
     expect(restored.getCurrentBar().time).toBe(3000);
 
-    // A genuinely new closed bar (time > current) advances normally.
     await restored.feedClosedBar(makeBar(4000, 103));
 
     expect(restored.getHistory(10).map((bar) => bar.time)).toEqual([1000, 2000, 3000]);
@@ -805,7 +790,6 @@ describe("LiveStrategyRunner", () => {
 
     expect(runner.getStopLossExchangeOrderIdList()).toEqual(["exsl_partial"]);
 
-    // Desired state unchanged, but the incomplete result forces a retry that cancels the partial set.
     await runner.feedClosedBar(makeBar(3000));
 
     const replaceCallList = port.callsOf("replaceStopLoss");
@@ -814,7 +798,6 @@ describe("LiveStrategyRunner", () => {
     expect((replaceCallList[1].args as ReplaceProtectiveOrderArgs).previousExchangeOrderIdList).toEqual(["exsl_partial"]);
     expect(runner.getStopLossExchangeOrderIdList()).toEqual(["exsl_full_a", "exsl_full_b"]);
 
-    // Complete now — no further replace at the same desired state.
     await runner.feedClosedBar(makeBar(4000));
 
     expect(port.callsOf("replaceStopLoss")).toHaveLength(2);
@@ -989,7 +972,6 @@ describe("LiveStrategyRunner", () => {
 
     expect(port.callsOf("replaceStopLoss")).toHaveLength(1);
 
-    // The cancel branch still runs while held: a stop fill must cancel the orphaned take-profit set.
     await runner.handleStopLossFilled({ price: 97 });
 
     expect(port.callsOf("cancelTakeProfit")).toHaveLength(1);
@@ -1058,7 +1040,6 @@ describe("LiveStrategyRunner", () => {
     expect(restored.getStopLossExchangeOrderIdList()).toEqual(["exsl_2"]);
     expect(restored.getDesiredStopLossReason()).toBe("lock_stop");
 
-    // A pre-2.0 snapshot carries scalar id fields instead of the lists.
     const legacySnapshot = { ...snapshot, stopLossExchangeOrderId: "legacy_sl", takeProfitExchangeOrderId: null };
 
     delete legacySnapshot.stopLossExchangeOrderIdList;
@@ -1097,14 +1078,12 @@ describe("LiveStrategyRunner", () => {
 
     await runner.feedClosedBar(makeBar(1000));
 
-    // The 1000 USD rung books as two pieces (600 + 400), each placed as its own exchange order.
     const placeCallList = port.callsOf("placeEntryOrder");
 
     expect(placeCallList).toHaveLength(2);
     expect(placeCallList.map((call) => (call.args as PlaceEntryOrderArgs).amountUsd)).toEqual([600, 400]);
     expect(runner.getPendingOrderList()).toHaveLength(2);
 
-    // Each piece fill books its own position sized by the piece, not by the logical rung.
     await runner.handleEntryOrderFilled({ exchangeOrderId: "ex_1" });
     await runner.handleEntryOrderFilled({ exchangeOrderId: "ex_2" });
 
@@ -1149,7 +1128,6 @@ describe("LiveStrategyRunner", () => {
         this.callList.push({ method: "placeEntryOrder", args });
         this.placeCount++;
 
-        // The first landing is accepted reduced (600 of 1000); the shortfall lands in full.
         return this.placeCount === 1
           ? { exchangeOrderId: "ex_reduced", acceptedAmountUsd: 600 }
           : { exchangeOrderId: `ex_top_${this.placeCount}` };
@@ -1202,8 +1180,6 @@ describe("LiveStrategyRunner", () => {
 
     await runner.feedClosedBar(makeBar(1000));
 
-    // Three passes placed 1000, 500 and 250 (each accepted halved); the 125 leftover stays booked
-    // for the next sync instead of looping forever.
     expect(port.callsOf("placeEntryOrder")).toHaveLength(3);
 
     const unplacedList = runner.getEntryOrderStateList().filter((order) => order.exchangeOrderId === null);
@@ -1267,7 +1243,6 @@ describe("LiveStrategyRunner", () => {
     await runner.feedClosedBar(makeBar(1000, 100));
 
     const snapshot = runner.getSnapshot();
-    // Simulate a snapshot persisted by an older SDK that did not carry bar context.
     const legacySnapshot = { ...snapshot };
 
     delete legacySnapshot.barHistory;
@@ -1480,8 +1455,6 @@ describe("LiveStrategyRunner", () => {
   });
 });
 
-// A strategy that gates on liquidity can only do so if the runner passes the turnover through. The
-// host (exchange feed) is the only one who knows it, so it rides along with each closed bar.
 describe("LiveStrategyRunner 24h volume", () => {
   function makeVolumeReadingStrategy(seenList: Array<number | null>): Strategy {
     return makeLadderStrategy({
@@ -1626,11 +1599,8 @@ describe("LiveStrategyRunner 24h volume", () => {
   });
 
   describe("deferred entry placement (the port answers \"not yet\")", () => {
-    // A port that pays the ladder out one rung at a time: the first unplaced order is placed, the
-    // rest are deferred — they stay booked but never reach the exchange until asked again.
     class PacingPort extends FakeExecutionPort {
       batchArgsList: PlaceEntryOrderArgs[][] = [];
-      /** The test flips this back to false to mimic the resting rung having filled. */
       hasRestingOrder = false;
       private nextPacedId = 1;
 
@@ -1712,8 +1682,6 @@ describe("LiveStrategyRunner 24h volume", () => {
 
       await runner.feedClosedBar(makeBar(1000));
 
-      // One placing pass, then one top-up pass that the port answers "not yet" to — and the loop ends
-      // there instead of running its third pass.
       expect(port.batchArgsList).toHaveLength(2);
       expect(port.batchArgsList[1]).toHaveLength(2);
       expect(runner.getEntryOrderStateList().map((order) => order.exchangeOrderId)).toEqual(["exp_1", null, null]);

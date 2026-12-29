@@ -7,7 +7,7 @@ Stable contract between [strategy-player](https://github.com/solncebro/strategy-
 ## Install
 
 ```bash
-yarn add @solncebro/strategy-player-sdk@^2.6.0
+yarn add @solncebro/strategy-player-sdk@^2.7.0
 ```
 
 Для местной разработки библиотеки:
@@ -66,6 +66,8 @@ Compile your strategy with `tsc` (or via esbuild bundling, which the player does
 - **`Strategy.backtestColumns`** — optional extra columns for the backtest trades table; values via `env.setPositionDisplay()` → `Trade.display`.
 - **`API_VERSION`** — the SDK version your bundle was built against.
 - **`stopLossSlippagePercent`** — необязательная настройка исполнения и `MockTradingEnv`: от 0 до 100 процентов размера позиции, по умолчанию 0. Дополнительный расход возникает только при фактическом убыточном стопе и уже входит в прибыль сделки; положительные составляющие доступны через `Trade.slippage` и `Trade.slippagePercent`. Цены исполнения и комиссии не меняются. Старые снимки без настройки восстанавливаются с нулём; подробности — §5.1 в `behavior.md`.
+
+- **v2.7 (необязательные добавления, по умолчанию поведение прежнее):** поля свечи `closeTime` (настоящее время закрытия — учитывается в защите от заглядывания вперёд при чтении других таймфреймов), `session`, `adjustmentFactor`; настройка `gapFillMode` (`"exact"` по умолчанию или `"open"` — исполнение по цене открытия, если свеча открылась за уровнем стопа, цели или лимитной заявки; `behavior.md` §4); календарь `tradingDayList` и метод `TradingEnv.getTradingDay()` (`behavior.md` §22); интервалы `"1W"` и `"1M"`.
 
 - **`Strategy.requiredIndicators`** — market series the host computes with the shared indicator library; the strategy only reads them (v2.6, `behavior.md` §20):
 
@@ -144,4 +146,4 @@ describe("my strategy", () => {
 
 ## Versioning
 
-Текущий выпуск — `2.6.0`. Выпуски `2.x` добавляют необязательные методы и поля; несовместимые изменения требуют следующей основной версии и руководства по переходу. Первый выпуск ветки `2.x` — `2.1.0` (`2.0.0` не выпускалась); изменения и переход с `1.8.0` описаны в [`CHANGELOG.md`](./CHANGELOG.md).
+Текущий выпуск — `2.7.0`. Выпуски `2.x` добавляют необязательные методы и поля; несовместимые изменения требуют следующей основной версии и руководства по переходу. Первый выпуск ветки `2.x` — `2.1.0` (`2.0.0` не выпускалась); изменения и переход с `1.8.0` описаны в [`CHANGELOG.md`](./CHANGELOG.md).

@@ -6,7 +6,6 @@ function makeBar(close: number, time: number): Bar {
   return { time, open: close, high: close + 10, low: close - 10, close, volume: 100 };
 }
 
-// behavior.md §6 — funding sign, the entryTime gate, and the applyFundingCost read-vs-charge split.
 describe("StrategyRuntimeContext — funding model", () => {
   it("positive funding rate: a long PAYS (balance down, Trade.funding < 0)", () => {
     const ctx = new StrategyRuntimeContext(10000, {
@@ -14,14 +13,14 @@ describe("StrategyRuntimeContext — funding model", () => {
     });
 
     ctx.processBar(makeBar(100, 1000));
-    ctx.openLong(100); // entryTime = 1000
-    ctx.processBar(makeBar(100, 2000)); // funding event at 2000: long pays 100 * 0.01 = 1
+    ctx.openLong(100);
+    ctx.processBar(makeBar(100, 2000));
     ctx.closePosition();
 
     const trade = ctx.getResult().tradeList[0];
 
     expect(trade.funding).toBeCloseTo(-1, 9);
-    expect(trade.netPnl).toBeCloseTo(-1, 9); // pnl 0, commission 0, funding -1
+    expect(trade.netPnl).toBeCloseTo(-1, 9);
     expect(ctx.getBalance()).toBeCloseTo(9999, 9);
   });
 
@@ -31,8 +30,8 @@ describe("StrategyRuntimeContext — funding model", () => {
     });
 
     ctx.processBar(makeBar(100, 1000));
-    ctx.openShort(100); // entryTime = 1000
-    ctx.processBar(makeBar(100, 2000)); // funding event at 2000: short receives 100 * 0.01 = 1
+    ctx.openShort(100);
+    ctx.processBar(makeBar(100, 2000));
     ctx.closePosition();
 
     const trade = ctx.getResult().tradeList[0];
@@ -48,8 +47,8 @@ describe("StrategyRuntimeContext — funding model", () => {
 
     ctx.processBar(makeBar(100, 1000));
     ctx.processBar(makeBar(100, 2000));
-    ctx.openLong(100); // entryTime = 2000, AFTER the 1500 funding event
-    ctx.processBar(makeBar(100, 3000)); // event at 1500 is consumed but gated out (1500 < 2000)
+    ctx.openLong(100);
+    ctx.processBar(makeBar(100, 3000));
     ctx.closePosition();
 
     const trade = ctx.getResult().tradeList[0];
@@ -70,7 +69,6 @@ describe("StrategyRuntimeContext — funding model", () => {
     ctx.processBar(makeBar(100, 1000));
     ctx.openLong(100);
 
-    // Readers work regardless of the cost flag (a funding strategy still needs its signal).
     expect(ctx.getCurrentFundingRate()).toBeCloseTo(0.01, 9);
 
     ctx.processBar(makeBar(100, 2000));
@@ -82,7 +80,7 @@ describe("StrategyRuntimeContext — funding model", () => {
 
     const trade = ctx.getResult().tradeList[0];
 
-    expect(trade.funding).toBe(0); // cost suppressed
+    expect(trade.funding).toBe(0);
     expect(ctx.getBalance()).toBe(10000);
   });
 

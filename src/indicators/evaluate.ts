@@ -1,20 +1,5 @@
 import type { Bar, IndicatorSpec, OiOhlc } from "../types";
 
-/**
- * The ONLY place that holds the indicator formulas. Backtest series, the rolling accumulator used by
- * mock/paper runners and the lazy live evaluation all call `evaluateIndicatorWindow`, so every
- * environment produces bit-identical numbers. Running sums and other algebraic shortcuts are
- * deliberately NOT used: the results must match the reference implementation to the last bit.
- *
- * Window semantics: the value "on bar i" is computed from a window that ENDS at bar i INCLUSIVE.
- *  - sma: the last `period` closes (fewer bars than `period` → null).
- *  - avgRangePercent: the last `period + 1` bars; non-null ones are kept, fewer than `period` → null,
- *    the last `period` are averaged (incremental mean of the per-bar range percent).
- *  - avgOiMovePercent: the last `period + 1` open-interest candles (positionally aligned with the bars,
- *    a missing candle is null); non-null ones are kept, fewer than `period` → null, the last `period` are
- *    averaged (mean of |open - close| / open * 100).
- */
-
 function calculatePriceRangePercent(high: number, low: number, direction: "short" | "long"): number | null {
   if (!Number.isFinite(high) || !Number.isFinite(low) || low <= 0 || high < low) return null;
 
@@ -76,12 +61,6 @@ function evaluateAvgOiMovePercent(period: number, oiWindow: ReadonlyArray<OiOhlc
   return sum / period;
 }
 
-/**
- * Evaluate one indicator on the bar that ENDS `barWindow` (inclusive). `barWindow` is oldest→newest and
- * may be longer than needed (only its tail is used). `oiWindow` is the open-interest candles for the
- * same bars (index-aligned, `null` = missing); it is only read by `avgOiMovePercent`.
- * Returns null while the window is not filled or a value is unusable.
- */
 export function evaluateIndicatorWindow(
   spec: IndicatorSpec,
   period: number,

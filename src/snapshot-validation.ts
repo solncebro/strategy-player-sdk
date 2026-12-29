@@ -493,10 +493,6 @@ export function validateAndCloneRuntimeSnapshot(value: unknown): StrategyRuntime
   return cloneSerializable<StrategyRuntimeSnapshot>(snapshot);
 }
 
-/**
- * Strategy state belongs to the strategy, not to the runner: it is deep-copied as is, without checking
- * its numbers, so a non-finite value inside it cannot break taking or restoring a snapshot.
- */
 function cloneOpaqueValue(value: unknown): unknown {
   if (Array.isArray(value)) return value.map(cloneOpaqueValue);
 
@@ -507,10 +503,6 @@ function cloneOpaqueRecord(record: Record<string, unknown>): Record<string, unkn
   return Object.fromEntries(Object.entries(record).map(([key, entry]) => [key, cloneOpaqueValue(entry)]));
 }
 
-/**
- * Checks and copies only the paper runner's own fields; `runtimeSnapshot` must come already validated
- * and copied, so the runtime part is walked once instead of once per wrapping layer.
- */
 export function assemblePaperSnapshot(snapshot: Record<string, unknown>, runtimeSnapshot: StrategyRuntimeSnapshot): PaperRunnerSnapshot {
   if (snapshot.version !== 1) throw new Error("Invalid snapshot: unsupported paper runner version");
 

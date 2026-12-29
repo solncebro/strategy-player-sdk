@@ -240,7 +240,6 @@ describe("MockTradingEnv — requiredIndicators", () => {
     mock.feedBar({ time: 2 * dayMs, open: 1, high: 2, low: 1, close: 1, volume: 1 }, ZERO_MA);
     mock.feedBar({ time: 3 * dayMs, open: 1, high: 2, low: 1, close: 1, volume: 1 }, ZERO_MA);
 
-    // day 0 and 1 closed at t = 2 days → sma(10, 11) = 10.5; day 2 closes at t = 3 days → sma(11, 12) = 11.5
     expect(seenList).toEqual([10.5, 11.5]);
   });
 
@@ -284,7 +283,6 @@ describe("MockTradingEnv — requiredIndicators", () => {
     paper.restoreSnapshot(snapshot);
     paper.feedClosedBar(barList[11]);
 
-    // The accumulators are not part of the snapshot: warm-up restarts, so the first bar after restore is null.
     expect(seenList.at(-1)).toBeNull();
   });
 });

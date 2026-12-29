@@ -9,6 +9,7 @@ import type {
   EquityPoint,
   FilledOrder,
   FundingRate,
+  GapFillMode,
   MaValues,
   OiOhlc,
   OiProvider,
@@ -19,6 +20,7 @@ import type {
   Strategy,
   TimeframeData,
   Trade,
+  TradingDay,
   TradingEnv,
 } from "../types";
 import { barDurationMs } from "./timeframe";
@@ -229,9 +231,13 @@ export class StrategyRuntimeContext implements TradingEnv {
     Map<number, MaValues>
   >();
   private readonly volume24hByResolution = new Map<string, Map<number, number>>();
-  /** resolution → indicator id → bar open time → value (host-computed, see Strategy.requiredIndicators). */
   private readonly indicatorSeriesByResolution = new Map<string, Map<string, Map<number, number>>>();
   private mainResolution: string | null = null;
+
+  private readonly gapFillMode: GapFillMode;
+  private readonly tradingDayList: TradingDay[];
+  private isProcessingBar = false;
+  private orderIdSetPlacedDuringBar = new Set<string>();
 
   constructor(initialBalance: number, options?: BacktestContextOptions) {
     this.balance = initialBalance;
@@ -256,6 +262,8 @@ export class StrategyRuntimeContext implements TradingEnv {
     this.auxSeriesData = options?.auxSeriesData ?? EMPTY_AUX_SERIES;
     this.oiOhlcByTime = new Map(options?.auxSeriesData?.oiOhlcByTime ?? []);
     this.oiProvider = options?.oiProvider ?? null;
+    this.gapFillMode = options?.gapFillMode ?? "exact";
+    this.tradingDayList = [...(options?.tradingDayList ?? [])].sort((a, b) => a.dayStart - b.dayStart);
 
     for (const data of options?.timeframeDataList ?? []) {
       this.timeframeStoreByRes.set(data.resolution, createTimeframeStore(data));
@@ -379,11 +387,6 @@ export class StrategyRuntimeContext implements TradingEnv {
     this.mainResolution = snapshot.mainResolution;
   }
 
-  /**
-   * Inject one open-interest OHLC candle (coins) for a bar time. Used by live/paper
-   * runners that receive open interest incrementally per closed bar; must be called
-   * before `processBar` for that bar so `getOiOhlc()/getOiOhlcHistory()` see it.
-   */
   setOiOhlc(time: number, oiBar: OiOhlc): void {
     this.oiOhlcByTime.set(time, oiBar);
   }
@@ -402,7 +405,6 @@ export class StrategyRuntimeContext implements TradingEnv {
     this.volume24hByResolution.set(resolution, mapByTime);
   }
 
-  /** Register a full indicator series (backtest): bar open time → value; warm-up bars are simply absent. */
   setIndicatorSeries(resolution: string, id: string, seriesByTime: Map<number, number>): void {
     let seriesById = this.indicatorSeriesByResolution.get(resolution);
 
@@ -414,10 +416,6 @@ export class StrategyRuntimeContext implements TradingEnv {
     seriesById.set(id, seriesByTime);
   }
 
-  /**
-   * Write one indicator value (mock/paper feeds, one bar at a time). `null` stores nothing and removes a
-   * previous value for that time, so a re-fed bar never keeps a stale number.
-   */
   setIndicatorValue(resolution: string, id: string, time: number, value: number | null): void {
     let seriesById = this.indicatorSeriesByResolution.get(resolution);
 
@@ -442,7 +440,6 @@ export class StrategyRuntimeContext implements TradingEnv {
     seriesByTime.set(time, value);
   }
 
-  /** Open-interest candle of a main-resolution bar time, without side effects (null when unknown). */
   peekOiOhlc(time: number): OiOhlc | null {
     if (this.oiProvider !== null) return this.oiProvider(time);
 
@@ -553,6 +550,9 @@ export class StrategyRuntimeContext implements TradingEnv {
       amountUsd,
       createdAtBar: this.currentBarIndex,
     });
+
+    if (this.isProcessingBar) this.orderIdSetPlacedDuringBar.add(id);
+
     return id;
   }
 
@@ -698,8 +698,6 @@ export class StrategyRuntimeContext implements TradingEnv {
     return store.auxSeriesData.oiOhlcByTime?.get(bar.time) ?? null;
   }
 
-  // With a provider the main-resolution series resolves by the price bars' times at call time —
-  // index-aligned with the frozen array (barHistory never contains the current bar), late OI visible.
   getOiOhlcHistory(count: number, resolution?: string): Array<OiOhlc | null> {
     if (resolution === undefined) {
       const startIndex = Math.max(0, this.barHistory.length - count);
@@ -852,9 +850,6 @@ export class StrategyRuntimeContext implements TradingEnv {
     this.displayByPositionId.set(positionId, data);
   }
 
-  // `_maValues` is accepted for backward-compat with existing callers (player / MockTradingEnv /
-  // PaperStrategyRunner) but is no longer used by the runtime: the main-TF MA the strategy sees comes
-  // straight from `strategy.onBar(bar, maValues, env)`, and MTF MAs come via setMaValuesForResolution.
   processBar(bar: Bar, _maValues?: MaValues): void {
     if (this.currentBar) {
       this.barHistory.push(this.currentBar);
@@ -865,13 +860,21 @@ export class StrategyRuntimeContext implements TradingEnv {
 
     this.advanceTimeframeStores(bar.time);
 
-    if (this.positionById.size > 0) {
-      this.updateRunningBest(bar);
-      this.checkStopLoss(bar);
+    this.orderIdSetPlacedDuringBar.clear();
+    this.isProcessingBar = true;
+
+    try {
+      if (this.positionById.size > 0) {
+        this.updateRunningBest(bar);
+        this.checkStopLoss(bar);
+      }
+
+      this.checkPendingOrders(bar);
+      this.checkEntryBarStopLoss(bar);
+    } finally {
+      this.isProcessingBar = false;
     }
 
-    this.checkPendingOrders(bar);
-    this.checkEntryBarStopLoss(bar);
     this.applyFunding(bar);
 
     this.equityList.push({
@@ -885,7 +888,7 @@ export class StrategyRuntimeContext implements TradingEnv {
     for (const store of this.timeframeStoreByRes.values()) {
       while (
         store.currentIndex + 1 < store.barList.length &&
-        store.barList[store.currentIndex + 1].time + store.durationMs <= mainBarTime
+        this.getBarCloseTime(store.barList[store.currentIndex + 1], store.durationMs) <= mainBarTime
       ) {
         store.currentIndex++;
         store.maCacheIndex = -2;
@@ -900,6 +903,42 @@ export class StrategyRuntimeContext implements TradingEnv {
         store.oiOhlcHistory.push(store.auxSeriesData.oiOhlcByTime?.get(bar.time) ?? null);
       }
     }
+  }
+
+  private getBarCloseTime(bar: Bar, durationMs: number): number {
+    return bar.closeTime ?? bar.time + durationMs;
+  }
+
+  getTradingDay(): TradingDay | null {
+    if (!this.currentBar || this.tradingDayList.length === 0) return null;
+
+    const timeMs = this.currentBar.time;
+    let low = 0;
+    let high = this.tradingDayList.length - 1;
+    let foundIndex = -1;
+
+    while (low <= high) {
+      const mid = (low + high) >> 1;
+
+      if (this.tradingDayList[mid].dayStart <= timeMs) {
+        foundIndex = mid;
+        low = mid + 1;
+      } else {
+        high = mid - 1;
+      }
+    }
+
+    if (foundIndex === -1) return null;
+
+    const day = this.tradingDayList[foundIndex];
+
+    return timeMs < day.dayEnd ? day : null;
+  }
+
+  private resolveLevelFillPrice(level: number, bar: Bar, direction: "down" | "up", isGapAllowed: boolean): number {
+    if (!isGapAllowed || this.gapFillMode !== "open") return level;
+
+    return direction === "down" ? Math.min(level, bar.open) : Math.max(level, bar.open);
   }
 
   forceCloseAll(): void {
@@ -993,11 +1032,7 @@ export class StrategyRuntimeContext implements TradingEnv {
     return { ...pos, pnl: this.calcPnl(pos, this.currentBar.close) };
   }
 
-  // Evaluate one position's stop-loss against a bar and, if breached, close it at
-  // the stop price (taker) and fire onOrderFill with a synthetic "stop" order.
-  // Returns true if the stop fired. Shared by the start-of-bar sweep (checkStopLoss)
-  // and the entry-bar sweep (checkEntryBarStopLoss).
-  private tryTriggerStopLoss(position: Position, bar: Bar): boolean {
+  private tryTriggerStopLoss(position: Position, bar: Bar, isGapAllowed: boolean): boolean {
     if (position.stopLoss === undefined) return false;
 
     const isTriggered =
@@ -1009,7 +1044,13 @@ export class StrategyRuntimeContext implements TradingEnv {
 
     const entryPrice = position.entryPrice;
     const runningBest = position.runningBest;
-    this.closePositionById({ positionId: position.id, exitPrice: position.stopLoss, exitReason: position.stopLossReason ?? "stop_loss", commissionType: "taker", isStopLoss: true });
+    const exitPrice = this.resolveLevelFillPrice(
+      position.stopLoss,
+      bar,
+      position.side === "long" ? "down" : "up",
+      isGapAllowed,
+    );
+    this.closePositionById({ positionId: position.id, exitPrice, exitReason: position.stopLossReason ?? "stop_loss", commissionType: "taker", isStopLoss: true });
 
     if (this.strategy?.onOrderFill) {
       this.strategy.onOrderFill(
@@ -1017,7 +1058,7 @@ export class StrategyRuntimeContext implements TradingEnv {
           id: `sl_${position.id}`,
           side: position.side === "long" ? "sell" : "buy",
           type: "stop",
-          price: position.stopLoss,
+          price: exitPrice,
           amountUsd: position.sizeUsd,
           fillTime: bar.time,
           positionId: position.id,
@@ -1033,32 +1074,26 @@ export class StrategyRuntimeContext implements TradingEnv {
 
   private checkStopLoss(bar: Bar): void {
     for (const position of [...this.positionById.values()]) {
-      if (this.tryTriggerStopLoss(position, bar)) continue;
+      if (this.tryTriggerStopLoss(position, bar, true)) continue;
 
       if (position.side === "long") {
         if (position.takeProfit !== undefined && bar.high >= position.takeProfit) {
-          this.closePositionById({ positionId: position.id, exitPrice: position.takeProfit, exitReason: position.takeProfitReason ?? "take_profit", commissionType: "taker" });
+          const exitPrice = this.resolveLevelFillPrice(position.takeProfit, bar, "up", true);
+          this.closePositionById({ positionId: position.id, exitPrice, exitReason: position.takeProfitReason ?? "take_profit", commissionType: "taker" });
         }
       } else {
         if (position.takeProfit !== undefined && bar.low <= position.takeProfit) {
-          this.closePositionById({ positionId: position.id, exitPrice: position.takeProfit, exitReason: position.takeProfitReason ?? "take_profit", commissionType: "taker" });
+          const exitPrice = this.resolveLevelFillPrice(position.takeProfit, bar, "down", true);
+          this.closePositionById({ positionId: position.id, exitPrice, exitReason: position.takeProfitReason ?? "take_profit", commissionType: "taker" });
         }
       }
     }
   }
 
-  // Entry-candle stop-loss for positions opened via a LIMIT fill on THIS bar.
-  // A limit fills when price reaches its level; the adverse extreme (short: bar.high,
-  // long: bar.low) is a continuation AFTER the fill, so a breach is unambiguously
-  // post-entry — the stop is triggered at the stop price on the same candle instead of
-  // letting the position ride to a catastrophic close. Take-profit is intentionally NOT
-  // checked here (the favorable extreme sits on the pre-fill side of a limit fill, so
-  // counting it would be a false fill). Market entries are excluded: they open at
-  // bar.close inside onBar, which runs after processBar, so no such position exists yet.
   private checkEntryBarStopLoss(bar: Bar): void {
     for (const position of [...this.positionById.values()]) {
       if (position.entryTime !== bar.time) continue;
-      this.tryTriggerStopLoss(position, bar);
+      this.tryTriggerStopLoss(position, bar, false);
     }
   }
 
@@ -1097,7 +1132,9 @@ export class StrategyRuntimeContext implements TradingEnv {
   }
 
   private fillOrder(order: PendingOrder, bar: Bar): void {
-    const fillPrice = order.price;
+    const isGapAllowed = !this.orderIdSetPlacedDuringBar.has(order.id);
+    const isDownMove = order.type === "limit" ? order.side === "buy" : order.side === "sell";
+    const fillPrice = this.resolveLevelFillPrice(order.price, bar, isDownMove ? "down" : "up", isGapAllowed);
     const commissionRate = order.type === "limit" ? this.commission.makerRate : this.commission.takerRate;
     const fillCommission = order.amountUsd * commissionRate;
     this.totalCommission += fillCommission;

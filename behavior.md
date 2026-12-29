@@ -1,7 +1,7 @@
 # strategy-player-sdk — Behavior Specification
 
 > **Audience:** authors of trading strategies who write code against `strategy-player-sdk`.
-> **Status:** Canonical. Pinned to `v2.6.0`. Evolves alongside the SDK; breaking changes are called out inline — see CHANGELOG.md for the full history and migration notes.
+> **Status:** Canonical. Pinned to `v2.7.0`. Evolves alongside the SDK; breaking changes are called out inline — see CHANGELOG.md for the full history and migration notes.
 >
 > Read this together with the TypeScript types in `src/types.ts` (or `dist/index.d.ts` after `yarn install`). Types alone tell you the **shape** of the API; this document tells you the **runtime semantics**.
 
@@ -140,7 +140,24 @@ Within (2), each pending order is checked exactly once per bar:
 - `stop sell` triggers when `bar.low ≤ price`,
 - `stop buy` triggers when `bar.high ≥ price`.
 
-Fill price is always `order.price`, not the bar OHLC. Денежная стоимость проскальзывания стопа описана в §5.1; она не изменяет цену исполнения.
+Fill price is `order.price`, not the bar OHLC, unless `gapFillMode: "open"` is set and the candle opened beyond the level (see "Gap fills" below). Денежная стоимость проскальзывания стопа описана в §5.1; она не изменяет цену исполнения.
+
+### Gap fills — `gapFillMode` (v2.7)
+
+`BacktestContextOptions.gapFillMode` (also `MockTradingEnvOptions.gapFillMode`) chooses the fill price when a candle **opens already beyond** a level. The trigger conditions (`bar.low` / `bar.high` comparisons above) never change — only the fill price does.
+
+- `"exact"` (default) — the fill price is the level itself. Identical to every earlier version.
+- `"open"` — if the candle opened beyond the level, the fill price is `bar.open`:
+  - a level reached by a **downward** move (long stop, short take-profit, limit buy) fills at `min(level, bar.open)`;
+  - a level reached by an **upward** move (short stop, long take-profit, limit sell) fills at `max(level, bar.open)`.
+
+  So a long position with stop 98 on a candle that opens at 90 exits at 90; a candle that opens at 100 still exits at 98. A limit buy at 95 on a candle that opens at 92 enters at 92.
+
+The chosen price is the one recorded everywhere: `Trade.exitPrice`, the `price` of the `onOrderFill` call and, for a limit order, `Position.entryPrice`. `stopLossSlippagePercent` (§5.1) is charged on top, as before.
+
+Two cases are **never** gap-filled, in either mode:
+- the **entry-candle stop-loss** (below) — the position was opened inside this candle, so the candle's open precedes the entry; the stop fills at the stop price;
+- a **limit order placed while the current `processBar` is running** (for example from `onOrderFill`) — it fills at its own price. Only orders that already existed before the bar began may gap-fill.
 
 ### Entry-candle stop-loss (limit fills)
 
@@ -285,11 +302,13 @@ All timestamps in the `TradingEnv` and all returned objects (`Bar.time`, `Positi
 
 Bars arrive in strict chronological order. There are no gaps within a contiguous market session; if the underlying data source has a gap, the engine does not synthesize bars to fill it.
 
+`Bar.closeTime?` (v2.7) is the real close time of a bar in milliseconds. A host passes it when bars have gaps or can be shortened (half-day sessions, weekly and monthly bars). When absent, the bar closes at `Bar.time + barDurationMs(resolution)`. The runtime uses it only for look-ahead protection of secondary timeframes (§11.1).
+
 ---
 
 ## 11. Resolution support (v1.1)
 
-Six resolutions are supported by the backtest engine:
+Eight resolutions are supported by the backtest engine:
 
 | Resolution string | TradingView label | Bar duration (ms) |
 |---|---|---|
@@ -299,6 +318,10 @@ Six resolutions are supported by the backtest engine:
 | `"60"` | 1h | 3_600_000 |
 | `"240"` | 4h | 14_400_000 |
 | `"1D"` | 1d | 86_400_000 |
+| `"1W"` | 1w | 604_800_000 |
+| `"1M"` | 1M | 2_678_400_000 (upper bound, 31 days) |
+
+`"1W"` and `"1M"` were added in v2.7. A calendar month has no fixed length, so `barDurationMs("1M")` returns the 31-day upper bound; hosts are expected to pass `Bar.closeTime` for weekly and monthly bars. Any other resolution string still throws `Unsupported resolution`.
 
 For `"30"`, `MaValues` (`ma25`, `ma50`, `ma100`, `ma200`) is loaded from a precomputed PostgreSQL table (`klines_30m_metrics`). For other resolutions, MAs are computed at runtime from a rolling window of the bar history. If a precomputed value is missing for a particular bar (gap in source), the runtime fills with `{ ma25: 0, ma50: 0, ma100: 0, ma200: 0 }` — strategies should defensively check for zero before using MAs.
 
@@ -326,7 +349,7 @@ export default defineStrategy({
 
 **What the runtime loads:** for each `(resolution, warmupBarCount)` pair in `requiredTimeframes`, the backtest engine fetches bars from `getKlineTable(resolution)` starting from `dateFrom - barDurationMs(resolution) * warmupBarCount` (so the strategy has full warm-up before the first main-TF bar) and the corresponding aux series from CoinGlass tables. Funding rate is shared across all timeframes (8-hour grid) and is **not** parameterized by resolution — use `getCurrentFundingRate()` / `getRecentFundingRates(N)` as before.
 
-**Look-ahead protection:** on each main-TF bar with timestamp `T`, the runtime advances a per-resolution pointer to the **last fully-closed** secondary bar — i.e. the maximum index `i` such that `secondary.barList[i].time + barDurationMs(secondary) ≤ T`. Methods called with a secondary `resolution` argument see only data up to that index. This mirrors live trading, where WebSocket kline streams only push closed bars.
+**Look-ahead protection:** on each main-TF bar with timestamp `T`, the runtime advances a per-resolution pointer to the **last fully-closed** secondary bar — i.e. the maximum index `i` such that `closeTimeOf(secondary.barList[i]) ≤ T`, where `closeTimeOf(bar)` is `bar.closeTime` when the host provided it and `bar.time + barDurationMs(secondary)` otherwise (v2.7). Methods called with a secondary `resolution` argument see only data up to that index. This mirrors live trading, where WebSocket kline streams only push closed bars.
 
 **API shape for MTF reads:**
 
@@ -391,6 +414,7 @@ Note the **subtle difference**: `getHistory(N)` (main TF) excludes the current b
 | `getAuxHistory(kind, N)` | `Array<number \| null>` | rolling history excluding current |
 | `getIndicator?(id, resolution?)` | `number \| null` | host-computed indicator value on the current bar, inclusive (v2.6, §20) |
 | `getIndicatorHistory?(id, count, resolution?)` | `Array<number \| null>` | last `count` values oldest→newest, including the current bar (v2.6, §20) |
+| `getTradingDay?()` | `TradingDay \| null` | trading day containing the current bar, from `tradingDayList` (v2.7, §22) |
 | `getParam(key, defaultValue)` | `ParamValue` | typed via `defineStrategy<TParams>` |
 | `getConfig()` | `Record<string, unknown>` | full raw JSON config object passed to the run |
 | `emitEvent(type, data)` | void | records an event with `currentBar.time` for visualization |
@@ -617,7 +641,7 @@ No running sums or other algebraic shortcuts are used: all environments evaluate
 
 ## 21. Versioning promise
 
-`v1.0.0` froze the surface; `v1.1.0` MTF; `v1.2.0` params validation; `v1.3.0` custom trading env adapter; `v1.4.0` funding history in adapter options; `v1.5.0` multi-position market opens; `v1.6.0` `allowedResolutions`; `v1.7.0` `totalPnlPercent` + `applyFundingCost` + `pnlPercent` formula bugfix; `v1.8.0` strategy-declared backtest columns (`Strategy.backtestColumns` + `Trade.display` + `setPositionDisplay`); `v2.1.0` first `2.x` release — money fields renamed to `*Usd`, live protective orders became sets of exchange orders, `placeEntryOrder` returns a result object, `onBeforeLimitFill` removed, plus exit-reason labels, `oiProvider`, entry-notional splitting and the entry-candle stop-loss check (`v2.0.0` was never published; see CHANGELOG.md for the migration guide from `v1.8.0`); `v2.2.0` extends `getVolume24h` (24h turnover, `v2.1.0`'s player-only addition) to the live and paper runners via `volume24hUsd?` on `feedClosedBar`/`catchUpBar` plus `MockTradingEnvOptions.resolution?`; `v2.3.0` adds `LiveStrategyRunner.handleEntryOrderPartiallyFilled` (a partially filled live order books its position immediately and keeps the shrunken remainder resting under the same exchange id) plus the optional `LiveExecutionPort.placeEntryOrderList` batch-placement method (a whole ladder goes out in one exchange request when the port supports it); `v2.4.0` adds `PlaceEntryOrderDeferredResult` (`{ isDeferred: true }`) so a port can defer an entry placement ("not yet") without it counting as a rejection, letting a port pace a ladder onto the exchange one rung at a time; `v2.5.0` adds the optional `stopLossSlippagePercent` money cost of a losing stop (§5.1, zero by default, so existing calls keep their results), paper runner and runtime snapshots with `setParams` (§3.1), and `LiveStrategyRunner.raiseHistoryLimit`; `v2.6.0` adds host-computed indicators (§20: `Strategy.requiredIndicators`, `TradingEnv.getIndicator` / `getIndicatorHistory`, the `./indicators` subpath). Future `v2.x` releases:
+`v1.0.0` froze the surface; `v1.1.0` MTF; `v1.2.0` params validation; `v1.3.0` custom trading env adapter; `v1.4.0` funding history in adapter options; `v1.5.0` multi-position market opens; `v1.6.0` `allowedResolutions`; `v1.7.0` `totalPnlPercent` + `applyFundingCost` + `pnlPercent` formula bugfix; `v1.8.0` strategy-declared backtest columns (`Strategy.backtestColumns` + `Trade.display` + `setPositionDisplay`); `v2.1.0` first `2.x` release — money fields renamed to `*Usd`, live protective orders became sets of exchange orders, `placeEntryOrder` returns a result object, `onBeforeLimitFill` removed, plus exit-reason labels, `oiProvider`, entry-notional splitting and the entry-candle stop-loss check (`v2.0.0` was never published; see CHANGELOG.md for the migration guide from `v1.8.0`); `v2.2.0` extends `getVolume24h` (24h turnover, `v2.1.0`'s player-only addition) to the live and paper runners via `volume24hUsd?` on `feedClosedBar`/`catchUpBar` plus `MockTradingEnvOptions.resolution?`; `v2.3.0` adds `LiveStrategyRunner.handleEntryOrderPartiallyFilled` (a partially filled live order books its position immediately and keeps the shrunken remainder resting under the same exchange id) plus the optional `LiveExecutionPort.placeEntryOrderList` batch-placement method (a whole ladder goes out in one exchange request when the port supports it); `v2.4.0` adds `PlaceEntryOrderDeferredResult` (`{ isDeferred: true }`) so a port can defer an entry placement ("not yet") without it counting as a rejection, letting a port pace a ladder onto the exchange one rung at a time; `v2.5.0` adds the optional `stopLossSlippagePercent` money cost of a losing stop (§5.1, zero by default, so existing calls keep their results), paper runner and runtime snapshots with `setParams` (§3.1), and `LiveStrategyRunner.raiseHistoryLimit`; `v2.6.0` adds host-computed indicators (§20: `Strategy.requiredIndicators`, `TradingEnv.getIndicator` / `getIndicatorHistory`, the `./indicators` subpath); `v2.7.0` adds optional bar fields (`closeTime`, `session`, `adjustmentFactor`), `gapFillMode` (§4), `tradingDayList` with `TradingEnv.getTradingDay` (§22) and the `1W` / `1M` resolutions. Future `v2.x` releases:
 - **may** add new optional methods to `TradingEnv` (`method?(): T | null`),
 - **may** add new optional parameters to existing `TradingEnv` methods (`foo(a, b?: string)`),
 - **may** add new optional fields to existing types (`{ existing: ..., newField?: ... }`),
@@ -627,3 +651,33 @@ No running sums or other algebraic shortcuts are used: all environments evaluate
 Breaking changes are reserved for the next major version and always ship with a migration guide.
 
 The constant `API_VERSION` exported from `@solncebro/strategy-player-sdk` reflects the SDK version your strategy was bundled against and always equals the package version. The runtime can read it for audit / mismatch detection.
+
+---
+
+## 22. Sessions, trading day and split-adjusted prices — v2.7
+
+Markets with extended hours, early closes and stock splits need a few facts the host knows and the runtime cannot derive. All of them are optional and additive: a host that does not pass them gets exactly the earlier behavior.
+
+### Bar fields
+
+- **`Bar.session?: "pre" | "regular" | "post" | "overnight"`** — the trading session the bar belongs to. The runtime never reads it; it is data for the strategy (for example, to skip entries outside the regular session).
+- **`Bar.adjustmentFactor?: number`** — the multiplier the host has **already applied** to this bar's prices because of a stock split: `raw price = price / adjustmentFactor`. Absent means `1`. The runtime does not rescale anything; a strategy that needs the raw exchange price divides itself.
+- **`Bar.closeTime?: number`** — see §10 and §11.1.
+
+### Trading day — `TradingDay` and `getTradingDay()`
+
+`BacktestContextOptions.tradingDayList` (also `MockTradingEnvOptions.tradingDayList`) is a host-provided calendar. Each entry:
+
+| Field | Meaning |
+|---|---|
+| `date` | trading date, `"YYYY-MM-DD"` |
+| `dayStart` | inclusive start of the trading-day window, ms |
+| `dayEnd` | exclusive end of the trading-day window, ms |
+| `regularOpen` | regular session open, ms |
+| `regularClose` | regular session close, ms (early-close days included) |
+
+`TradingEnv.getTradingDay?(): TradingDay | null` returns the entry with `dayStart <= currentBar.time < dayEnd`. It returns `null` when the list is empty, when there is no current bar yet, or when the bar falls outside every day. The runtime keeps its own copy of the list sorted by `dayStart` and looks the day up by binary search, so the input order does not matter and later changes to the caller's array have no effect.
+
+### Snapshots
+
+`gapFillMode` and `tradingDayList` are constructor options and are **not** part of runtime or paper snapshots (snapshot format version 1 is unchanged). A runtime restored from a snapshot keeps the options it was constructed with; the host passes them again when it creates the new runtime. `closeTime`, `session` and `adjustmentFactor` live on bars and travel inside snapshots with them.

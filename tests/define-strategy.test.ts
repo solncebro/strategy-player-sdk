@@ -9,7 +9,6 @@ describe("defineStrategy<TParams>", () => {
       version: "1.0",
       params: { x: 5, name: "abc", flag: true },
       onBar() {
-        /* no-op */
       },
     });
 
@@ -49,16 +48,12 @@ describe("defineStrategy<TParams>", () => {
       version: "1.0",
       params: {},
       init() {
-        /* no-op */
       },
       onBar() {
-        /* no-op */
       },
       onOrderFill() {
-        /* no-op */
       },
       onEnd() {
-        /* no-op */
       },
     });
 
